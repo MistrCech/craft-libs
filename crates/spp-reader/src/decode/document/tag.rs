@@ -55,7 +55,7 @@ impl ValueTag {
     /// its size is unknown, so it stays an unknown tag.
     pub fn from_compact(tag: u32) -> Option<Self> {
         match tag {
-            0x15 => None,
+            0x15 => Some(ValueTag::ChannelType),
             0x16 => Some(ValueTag::WideMask),
             _ => Self::from_byte(u8::try_from(tag).ok()?),
         }

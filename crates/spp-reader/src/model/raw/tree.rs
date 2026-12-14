@@ -138,6 +138,14 @@ impl RawObject {
         }
     }
 
+    /// The first two components of a vector field.
+    pub fn vec2(&self, name: &str) -> Option<[f32; 2]> {
+        match self.floats(name)? {
+            [a, b, ..] => Some([*a, *b]),
+            _ => None,
+        }
+    }
+
     /// The first three components of a vector field.
     pub fn vec3(&self, name: &str) -> Option<[f32; 3]> {
         match self.floats(name)? {

@@ -50,6 +50,13 @@ impl Description {
     /// lists a helper graph without outputs, "Make Radial Snippet", before the material): the first graph with outputs
     /// is taken, else the first.
     pub fn parse(xml: &[u8]) -> Result<Description, DecodeError> {
+        Ok(Self::parse_each(xml)?.into_iter().next().unwrap_or_default())
+    }
+
+    /// Every graph the description lists that has outputs, in order (else the first graph alone), each with the
+    /// root's assembly uid and cooker build. A package can compile several graphs into one assembly (seen: a pack of
+    /// twelve camouflage patterns, one output each); each is used on its own.
+    pub fn parse_each(xml: &[u8]) -> Result<Vec<Description>, DecodeError> {
         let text = std::str::from_utf8(xml).map_err(|e| DecodeError::invalid(RECORD, e.to_string()))?;
         let (mut asm_uid, mut cooker_build) = (None, None);
         let mut graphs = Vec::new();
@@ -65,11 +72,16 @@ impl Description {
                 _ => break,
             }
         }
-        let pick = graphs.iter().position(|g| !g.outputs.is_empty()).unwrap_or(0);
-        let mut d = graphs.into_iter().nth(pick).unwrap_or_default();
-        d.asm_uid = asm_uid;
-        d.cooker_build = cooker_build;
-        Ok(d)
+        let mut picked: Vec<Description> = if graphs.iter().any(|g| !g.outputs.is_empty()) {
+            graphs.into_iter().filter(|g| !g.outputs.is_empty()).collect()
+        } else {
+            graphs.into_iter().take(1).collect()
+        };
+        for d in &mut picked {
+            d.asm_uid = asm_uid;
+            d.cooker_build = cooker_build;
+        }
+        Ok(picked)
     }
 
     /// The first graph in `text` (and the root element's attributes, if they come before it).
@@ -274,5 +286,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(one.label, "H");
+    }
+
+    #[test]
+    fn every_graph_with_outputs_is_described_on_its_own() {
+        let xml = root_xml(
+            r#"<?xml version="1.0"?>
+<ROOT formatversion="2.1" asmuid="7" cookerbuild="9" content="full">
+ <graphs count="3">
+  <graph pkgurl="pkg://a" label="A"><outputs count="1"><output uid="5" identifier="output" format="0"/></outputs>
+   <inputs count="1"><input uid="1" identifier="Color1" type="2" default="1,0,0"/></inputs></graph>
+  <graph pkgurl="pkg://helper" label="Helper"><outputs count="0"></outputs></graph>
+  <graph pkgurl="pkg://b" label="B"><outputs count="1"><output uid="6" identifier="output" format="0"/></outputs>
+   <inputs count="1"><input uid="2" identifier="Color1" type="2" default="0,0,1"/></inputs></graph>
+ </graphs></ROOT>"#,
+        );
+        let each = Description::parse_each(xml.as_bytes()).unwrap();
+        assert_eq!(each.iter().map(|d| d.pkg_url.as_str()).collect::<Vec<_>>(), ["pkg://a", "pkg://b"]);
+        assert!(each.iter().all(|d| (d.asm_uid, d.cooker_build) == (Some(7), Some(9))));
+        assert_eq!((each[1].output(6).map(|o| o.identifier.as_str()), each[1].output(5)), (Some("output"), None));
+        assert_eq!((each[1].input(2).map(|i| i.default.as_deref()), each[1].input(1)), (Some(Some("0,0,1")), None));
+        // the single description is the first of them
+        assert_eq!(Description::parse(xml.as_bytes()).unwrap(), each[0]);
     }
 }

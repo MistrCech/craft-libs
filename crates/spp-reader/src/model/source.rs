@@ -1,5 +1,5 @@
 //! [`ProjectSource`]: where a fill, a brush or a procedural input takes its values from
-//! (`DataSourceUniform`, `DataSourceBitmap`, `DataSourceProcedural`, `DataSourceReference`).
+//! (`DataSourceUniform`, `DataSourceBitmap`, `DataSourceProcedural`, `DataSourceReference`, `DataSourceText`).
 
 use super::channel::ChannelMask;
 use super::effect::Levels;
@@ -18,6 +18,8 @@ pub enum ProjectSource {
     Procedural(ProceduralSource),
     /// The content of an anchor point elsewhere in the stack.
     Reference(ReferenceSource),
+    /// Text drawn in a font resource the file carries.
+    Text(TextSource),
     /// A class the model does not know.
     Other(RawEntry),
 }
@@ -79,6 +81,40 @@ pub struct ReferenceSource {
     pub mode: u64,
 }
 
+/// `DataSourceText`: text drawn in a font into an image of its own, which the fill lays on like a bitmap. The meanings
+/// are read from the field names (Inferred); none is measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSource {
+    pub uid: Option<u64>,
+    pub channels: ChannelMask,
+    /// `text`: one or more lines.
+    pub text: String,
+    /// `urlToFontRes`: the font resource (`/<name>?version=<id>.ttf`).
+    pub font_url: String,
+    /// `size`: the text's size when `auto_size` is off.
+    pub size: f32,
+    /// `autoSize`: the text sized to the image, inside `auto_padding`.
+    pub auto_size: bool,
+    /// `autoPadding`: the margin left around auto-sized text (x, y), as a share of the image.
+    pub auto_padding: [f32; 2],
+    /// `letterSpacing`, `lineSpacing`.
+    pub letter_spacing: f32,
+    pub line_spacing: f32,
+    /// `horizontalAlignment`, `verticalAlignment` (enums).
+    pub horizontal_alignment: u64,
+    pub vertical_alignment: u64,
+    /// `offset`: the text moved within the image (x, y).
+    pub offset: [f32; 2],
+    /// `foregroundColor`, `backgroundColor`, `backgroundOpacity`, `opacity`.
+    pub foreground: [f32; 3],
+    pub background: [f32; 3],
+    pub background_opacity: f32,
+    pub opacity: f32,
+    /// `resolutionOverride` (enum) and `manualResolutionOverride` (width, height): the image's size.
+    pub resolution_override: u64,
+    pub manual_resolution: [i32; 2],
+}
+
 impl ProjectSource {
     pub fn channels(&self) -> ChannelMask {
         match self {
@@ -86,6 +122,7 @@ impl ProjectSource {
             ProjectSource::Bitmap(s) => s.channels,
             ProjectSource::Procedural(s) => s.channels,
             ProjectSource::Reference(s) => s.channels,
+            ProjectSource::Text(s) => s.channels,
             ProjectSource::Other(_) => ChannelMask::default(),
         }
     }
@@ -97,6 +134,7 @@ impl ProjectSource {
             ProjectSource::Bitmap(_) => "bitmap",
             ProjectSource::Procedural(_) => "procedural",
             ProjectSource::Reference(_) => "reference",
+            ProjectSource::Text(_) => "text",
             ProjectSource::Other(_) => "other",
         }
     }

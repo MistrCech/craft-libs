@@ -5,7 +5,7 @@ use crate::decode::document::Scalar;
 use crate::model::channel::{ChannelMask, ProjectChannel};
 use crate::model::procedural::{Procedural, ProceduralInput, ProceduralOutput, Tweak, TweakValue};
 use crate::model::raw::RawObject;
-use crate::model::source::{BitmapSource, ProceduralSource, ProjectSource, ReferenceSource, UniformSource};
+use crate::model::source::{BitmapSource, ProceduralSource, ProjectSource, ReferenceSource, TextSource, UniformSource};
 
 impl ModelBuilder {
     pub(super) fn source(&mut self, s: &RawObject, depth: usize) -> ProjectSource {
@@ -40,6 +40,29 @@ impl ModelBuilder {
             }
             "DataSourceProcedural" => ProjectSource::Other(self.too_deep(s)),
             "DataSourceReference" => ProjectSource::Reference(self.reference(s, uid, channels)),
+            "DataSourceText" => {
+                self.seen(s);
+                ProjectSource::Text(TextSource {
+                    uid,
+                    channels,
+                    text: s.string("text").unwrap_or_default().to_string(),
+                    font_url: s.string("urlToFontRes").unwrap_or_default().to_string(),
+                    size: s.f32("size").unwrap_or(0.5),
+                    auto_size: s.bool("autoSize").unwrap_or(true),
+                    auto_padding: s.vec2("autoPadding").unwrap_or([0.0; 2]),
+                    letter_spacing: s.f32("letterSpacing").unwrap_or(0.0),
+                    line_spacing: s.f32("lineSpacing").unwrap_or(1.0),
+                    horizontal_alignment: s.u64("horizontalAlignment").unwrap_or(0),
+                    vertical_alignment: s.u64("verticalAlignment").unwrap_or(0),
+                    offset: s.vec2("offset").unwrap_or([0.0; 2]),
+                    foreground: s.vec3("foregroundColor").unwrap_or([1.0; 3]),
+                    background: s.vec3("backgroundColor").unwrap_or([0.0; 3]),
+                    background_opacity: s.f32("backgroundOpacity").unwrap_or(0.0),
+                    opacity: s.f32("opacity").unwrap_or(1.0),
+                    resolution_override: s.u64("resolutionOverride").unwrap_or(0),
+                    manual_resolution: s.ivec2("manualResolutionOverride").unwrap_or([0; 2]),
+                })
+            }
             _ => ProjectSource::Other(self.raw(s)),
         }
     }

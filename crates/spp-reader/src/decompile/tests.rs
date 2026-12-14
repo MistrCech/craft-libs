@@ -308,3 +308,13 @@ fn a_text_node_draws_its_text_input_with_the_stored_truetype_font_or_else_the_bu
     assert!(d.text.contains("node 1 text y_up=1 fn.text=") && !d.text.contains("resource font_"), "{}", d.text);
     assert!(d.warnings.iter().any(|w| w.contains("CFF")), "{:?}", d.warnings);
 }
+
+#[test]
+fn a_graph_sharing_its_assembly_keeps_only_the_nodes_its_outputs_reach() {
+    // node 5 and 6 belong to another graph of the package; 99999 is the black of an unconnected input
+    let body = "node 100000 input_value name=\"Color1\" type=2\nnode 1 color r=0 g=0 b=0\nnode 2 blend a=@1 b=@99999\n\
+                node 3 pixel_processor fn=\"f1\" in0=@2 in1=@4\nnode 4 uniform\nnode 5 blend a=@6\nnode 6 color\noutput output 3\n";
+    let mut kept: Vec<usize> = super::reached(body, [3]).into_iter().collect();
+    kept.sort_unstable();
+    assert_eq!(kept, [1, 2, 3, 4, 99999]);
+}

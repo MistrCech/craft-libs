@@ -107,6 +107,7 @@ pub(super) fn source_text(s: &ProjectSource) -> String {
             format!("{} ← {name} ({tweaks} tweaks)", p.channels)
         }
         ProjectSource::Reference(r) => format!("{} ← anchor {:?}", r.channels, r.anchor_label),
+        ProjectSource::Text(t) => format!("text {:?} in {}", t.text, t.font_url.split('?').next().unwrap_or_default()),
         ProjectSource::Other(raw) => format!("raw {}", raw.class),
     }
 }
