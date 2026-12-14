@@ -98,7 +98,12 @@ impl ProjectFile {
             .ok()
             .and_then(|data| DocumentHeader::parse(&data).ok())
             .is_some_and(|h| h.layout == DocumentLayout::Compact);
-        let numbering = if compact { LeafNumbering::Index } else { LeafNumbering::Bit };
+        // A leaf above the last mask index (71) can only be a channel bit: some compact-layout files keep bits.
+        let bit_leaf = self
+            .layout
+            .datasets_under(paths::TEXTURE_CACHE)
+            .any(|d| d.path.rsplit('/').next().and_then(|leaf| leaf.parse::<u64>().ok()).is_some_and(|n| n > 71));
+        let numbering = if compact && !bit_leaf { LeafNumbering::Index } else { LeafNumbering::Bit };
         CacheEntryRef::all_in(&self.layout, numbering)
     }
 

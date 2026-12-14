@@ -78,6 +78,11 @@ impl PackageGraph<'_> {
         Description::parse(self.xml)
     }
 
+    /// Every graph compiled into this one assembly, each described on its own (see [`Description::parse_each`]).
+    pub fn descriptions(&self) -> Result<Vec<Description>, DecodeError> {
+        Description::parse_each(self.xml)
+    }
+
     /// The compiled graph.
     pub fn assembly(&self) -> Result<Assembly, DecodeError> {
         Assembly::parse(self.compiled_graph)

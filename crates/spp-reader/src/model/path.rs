@@ -3,7 +3,7 @@
 //! one change at a time.
 //!
 //! - `points` is a cubic Bézier spline in the stored mesh's space: anchor, its out-handle, the next anchor's in-handle,
-//!   the next anchor, and so on (`type` 1, 3, 2, 1, ...). Anchors carry the surface normal and a `size` and `opacity`
+//!   the next anchor, and so on (`type` 1, 3, 2, 1, ...; an anchor may store 0 instead of 1, ends included). Anchors carry the surface normal and a `size` and `opacity`
 //!   of 0 … 1 (1 when clicked); handles store zeros there (except on the closing segment).
 //! - A closed path (`isClosed`) repeats its first anchor at the end, with the closing segment's handles before it.
 //! - Default handles, as placed by clicks (Inferred, not needed to replay: the handles are stored): a third of the
@@ -15,7 +15,8 @@ use super::stroke::StoredMat4;
 /// What a key of a path is (`type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKeyKind {
-    /// 1: a point the path passes through.
+    /// 1 or 0: a point the path passes through. Paths of several anchors store either at an anchor, ends included
+    /// (seen: `1 3 2 0 3 2 0 3 2 1`, `0 3 2 1 3 2 0 ... 0`); both have a normal, a size and an opacity like an anchor.
     Anchor,
     /// 2: the handle before an anchor.
     In,
@@ -27,7 +28,7 @@ pub enum PathKeyKind {
 impl PathKeyKind {
     pub fn from_value(v: u64) -> PathKeyKind {
         match v {
-            1 => PathKeyKind::Anchor,
+            0 | 1 => PathKeyKind::Anchor,
             2 => PathKeyKind::In,
             3 => PathKeyKind::Out,
             other => PathKeyKind::Other(other),
@@ -153,5 +154,50 @@ impl StrokePath3d {
     /// The anchors.
     pub fn anchors(&self) -> impl Iterator<Item = &PathKey> + '_ {
         self.points.iter().filter(|k| k.kind == PathKeyKind::Anchor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path of `types` (the file's `type` per key), anchors on x = 0, 1, 2, ... and handles between them.
+    fn path(types: &[u64]) -> StrokePath3d {
+        let mut x = 0.0;
+        let points = types
+            .iter()
+            .map(|&t| {
+                let kind = PathKeyKind::from_value(t);
+                let anchor = kind == PathKeyKind::Anchor;
+                let position = [x, 0.0, 0.0];
+                x += 1.0 / 3.0;
+                PathKey { kind, position, normal: if anchor { [0.0, 0.0, 1.0] } else { [0.0; 3] }, size: f32::from(u8::from(anchor)), opacity: 1.0 }
+            })
+            .collect();
+        StrokePath3d {
+            label: "Path 1".into(),
+            closed: false,
+            points,
+            complete: true,
+            uid: None,
+            random_seed: 0,
+            duplicate_count: 0,
+            duplicate_matrix: [0.0; 16],
+        }
+    }
+
+    #[test]
+    fn anchors_stored_as_type_0_are_anchors() {
+        // as saved: inner anchors 0, ends 1; or ends 0 and inner anchors either
+        for types in [&[1, 3, 2, 0, 3, 2, 0, 3, 2, 1][..], &[0, 3, 2, 1, 3, 2, 0, 3, 2, 0]] {
+            let p = path(types);
+            assert_eq!(p.anchors().count(), 4);
+            let segments = p.segments();
+            assert_eq!(segments.len(), 3);
+            let ends: Vec<_> = segments.iter().map(|s| (s.points[0][0], s.points[3][0])).collect();
+            let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+            assert!(ends.iter().zip([(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]).all(|((a, b), (c, d))| near(*a, c) && near(*b, d)), "{ends:?}");
+            assert!(segments.iter().all(|s| s.size == [1.0, 1.0]));
+        }
     }
 }

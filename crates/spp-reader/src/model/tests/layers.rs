@@ -117,6 +117,31 @@ fn unknown_classes_are_kept_raw_and_counted() {
 }
 
 #[test]
+fn text_sources_keep_the_text_font_and_layout() {
+    let text = obj(
+        "DataSourceText",
+        vec![
+            ("autoPadding", V::Floats(0x02, vec![0.25, 0.5])),
+            ("autoSize", V::Bool(true)),
+            ("foregroundColor", V::Vec3([1.0, 0.5, 0.25])),
+            ("lineSpacing", V::Float(1.2)),
+            ("size", V::Float(0.5)),
+            ("text", V::Str("Hi")),
+            ("uid", V::Uid(7)),
+            ("urlToFontRes", V::Str("/Font?version=ab.ttf")),
+            ("verticalAlignment", V::Enum(1)),
+        ],
+    );
+    let (doc, report) = build(&single_set(vec![layer(10, "L", vec![fill(20, vec![text])], vec![], None)]));
+    let ProjectEffect::Fill(f) = &doc.texture_sets[0].layers[0].content[0] else { panic!("fill") };
+    let ProjectSource::Text(t) = &f.sources[0] else { panic!("text source") };
+    assert_eq!((t.text.as_str(), t.font_url.as_str(), t.uid), ("Hi", "/Font?version=ab.ttf", Some(7)));
+    assert_eq!((t.auto_size, t.auto_padding, t.size, t.line_spacing), (true, [0.25, 0.5], 0.5, 1.2));
+    assert_eq!((t.foreground, t.vertical_alignment, t.opacity), ([1.0, 0.5, 0.25], 1, 1.0));
+    assert_eq!(report.raw(), 0);
+}
+
+#[test]
 fn another_root_class_gives_an_empty_model() {
     let bytes = document(2, obj("DataLayersStackState", vec![("uid", V::Uid(1))]));
     let (doc, report) = build(&bytes);

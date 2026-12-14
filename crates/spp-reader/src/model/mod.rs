@@ -64,7 +64,9 @@ pub use procedural::{Procedural, ProceduralInput, ProceduralOutput, Tweak, Tweak
 pub use raw::RawTree;
 pub use raw_entry::RawEntry;
 pub use report::{ClassTally, ModelReport};
-pub use source::{BitmapSource, ProceduralSource, ProjectSource, ReferenceSource, STROKE_WIRE_RANDOM_START, STROKE_WIRE_SEED, UniformSource};
+pub use source::{
+    BitmapSource, ProceduralSource, ProjectSource, ReferenceSource, STROKE_WIRE_RANDOM_START, STROKE_WIRE_SEED, TextSource, UniformSource,
+};
 pub use stroke::{ProjectStroke, StoredMat4, StrokeKey, StrokeView, TimelineKey};
 pub use summary::{ContentKind, StackSummary};
 pub use texture_set::{ChannelDecl, MeshMapRef, ProjectTextureSet};

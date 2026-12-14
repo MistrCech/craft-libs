@@ -69,6 +69,39 @@ pub struct Decompiled {
 
 /// Graph text for `asm` described by `desc`, rendered at `size` pixels.
 pub fn decompile(desc: &Description, asm: &Assembly, size: usize) -> Decompiled {
+    let (all, body) = write(desc, asm, size, None);
+    // An assembly can hold the other graphs of its package too (outputs this description does not list): of its
+    // nodes only those this graph's outputs reach are written, so it carries none of theirs. A description none of
+    // whose outputs the assembly binds keeps every node, as before.
+    if all.outputs.is_empty() || asm.outputs.iter().all(|uid| desc.output(*uid).is_some()) {
+        return all;
+    }
+    let keep = reached(&body, all.outputs.iter().map(|(_, n)| *n));
+    write(desc, asm, size, Some(&keep)).0
+}
+
+/// The node ids the `node` lines of `body` reach from `from` through their `@id` references, `from` included.
+fn reached(body: &str, from: impl IntoIterator<Item = usize>) -> std::collections::HashSet<usize> {
+    let mut refs = std::collections::HashMap::new();
+    for rest in body.lines().filter_map(|l| l.strip_prefix("node ")) {
+        let Some(id) = rest.split_whitespace().next().and_then(|w| w.parse::<usize>().ok()) else { continue };
+        let to: Vec<usize> =
+            rest.split('@').skip(1).filter_map(|s| s.split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse().ok())).collect();
+        refs.insert(id, to);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut todo: Vec<usize> = from.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        if seen.insert(n) {
+            todo.extend(refs.get(&n).into_iter().flatten().copied());
+        }
+    }
+    seen
+}
+
+/// The graph text, and its body (the main graph's nodes, outputs and exposed parameters); with `keep`, only the
+/// atomic nodes whose ids it holds.
+fn write(desc: &Description, asm: &Assembly, size: usize, keep: Option<&std::collections::HashSet<usize>>) -> (Decompiled, String) {
     let mut fns = Functions::default();
     fns.values = value_nodes(asm);
     let mut warnings = Vec::new();
@@ -88,6 +121,9 @@ pub fn decompile(desc: &Description, asm: &Assembly, size: usize) -> Decompiled 
     let mut colour_nodes = Vec::new();
     for (i, n) in asm.atomic_nodes().into_iter().enumerate() {
         colour_nodes.push(n.as_ref().is_ok_and(|a| a.color));
+        if keep.is_some_and(|k| !k.contains(&nid(i))) {
+            continue;
+        }
         let line = match n {
             Ok(a) => node_line(&a, desc, asm, &images, &mut fns, &mut programs, &mut embedded, &mut warnings),
             Err(e) => {
@@ -141,7 +177,7 @@ pub fn decompile(desc: &Description, asm: &Assembly, size: usize) -> Decompiled 
     }
     text += &body;
     warnings.extend(fns.warnings);
-    Decompiled { text: text.into(), images, image_defaults, outputs, warnings, colour_outputs }
+    (Decompiled { text: text.into(), images, image_defaults, outputs, warnings, colour_outputs }, body)
 }
 
 /// What the pixel processors of a graph store in its value memory.
@@ -176,10 +212,11 @@ pub fn find_and_decompile(packages: &[Vec<u8>], graph: &str, size: usize) -> Res
     for data in packages {
         let Ok(archive) = GraphPackage::read(data) else { continue };
         for g in archive.graphs() {
-            let desc = g.description()?;
-            if g.name() == graph || desc.pkg_url == format!("pkg://{graph}") || desc.label == graph {
-                let asm = g.assembly()?;
-                return Ok(Some(decompile(&desc, &asm, size)));
+            for desc in g.descriptions()? {
+                if g.name() == graph || desc.pkg_url == format!("pkg://{graph}") || desc.label == graph {
+                    let asm = g.assembly()?;
+                    return Ok(Some(decompile(&desc, &asm, size)));
+                }
             }
         }
     }
