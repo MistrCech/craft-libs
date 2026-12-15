@@ -79,6 +79,10 @@ pub struct ReferenceSource {
     pub bindings: Vec<(u64, u64)>,
     /// `mode` (2 ×430, 0 ×31, 1 ×6; meaning not known).
     pub mode: u64,
+    /// `alphaMatte`: 0 reads the anchor's channel as it is; 1 (seen only on masks reading their own layer's content
+    /// anchor, BaseColor bound) matches the original only as the anchor's coverage, not its colour (Inferred from one
+    /// file: USV2_BadDragon, logo masks).
+    pub alpha_matte: u64,
 }
 
 /// `DataSourceText`: text drawn in a font into an image of its own, which the fill lays on like a bitmap. The meanings

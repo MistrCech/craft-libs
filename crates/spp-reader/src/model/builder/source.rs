@@ -87,6 +87,7 @@ impl ModelBuilder {
             levels,
             bindings,
             mode: s.u64("mode").unwrap_or(0),
+            alpha_matte: s.u64("alphaMatte").unwrap_or(0),
         }
     }
 

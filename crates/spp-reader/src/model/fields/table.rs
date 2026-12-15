@@ -434,7 +434,7 @@ pub(super) static TABLE: &[Entry] = &[
     ("DataSourceProcedural", "stampCycleCount", Read),
     ("DataSourceProcedural", "strokeWires", Read),
     ("DataSourceProcedural", "uid", Read),
-    ("DataSourceReference", "alphaMatte", Unhandled { default: "e0", what: "how the anchor's alpha is matted" }),
+    ("DataSourceReference", "alphaMatte", Read),
     ("DataSourceReference", "channelTypes", Read),
     ("DataSourceReference", "levels", Read),
     ("DataSourceReference", "mode", Read),
