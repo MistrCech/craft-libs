@@ -3,7 +3,7 @@
 use super::ModelBuilder;
 use crate::model::channel::ProjectChannel;
 use crate::model::raw::RawObject;
-use crate::model::texture_set::{ChannelDecl, MeshMapRef, ProjectTextureSet};
+use crate::model::texture_set::{ChannelDecl, MeshMapRef, ProjectTextureSet, UvTile};
 
 impl ModelBuilder {
     pub(super) fn texture_set(&mut self, material: &RawObject) -> ProjectTextureSet {
@@ -39,8 +39,17 @@ impl ModelBuilder {
             layers,
             mesh_maps: mesh_maps(material),
             uses_uv_tiles: material.bool("useUVTiles").unwrap_or(false),
-            uv_tile_entries: material.list("uvTiles").len(),
+            uv_tiles: material.objects("uvTiles").map(|t| self.uv_tile(t)).collect(),
             unhandled: Vec::new(),
+        }
+    }
+
+    fn uv_tile(&mut self, tile: &RawObject) -> UvTile {
+        self.seen(tile);
+        UvTile {
+            indices: tile.ivec2("indices").unwrap_or_default(),
+            resolution_log2: tile.ivec2("resolutionLog2").filter(|_| tile.bool("resolutionOverridden").unwrap_or(false)),
+            active: tile.bool("active").unwrap_or(true),
         }
     }
 

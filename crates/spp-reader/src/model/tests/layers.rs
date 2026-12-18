@@ -22,10 +22,23 @@ fn reads_the_texture_set() {
 #[test]
 fn reads_whether_a_set_is_painted_per_uv_tile() {
     let (doc, _) = build(&single_set(vec![]));
-    assert_eq!((doc.texture_sets[0].uses_uv_tiles, doc.texture_sets[0].uv_tile_entries), (false, 0));
+    assert_eq!((doc.texture_sets[0].uses_uv_tiles, doc.texture_sets[0].uv_tiles.len()), (false, 0));
     let channel = obj("DataChannel", vec![("format", V::Enum(0)), ("type", V::Channel(1)), ("userName", V::Str(""))]);
     let material_stack = obj("DataMaterialStack", vec![("channels", V::List(vec![channel])), ("stack", stack("DataStackLayers", 3, vec![]))]);
-    let tile = || obj("DataUVTile", vec![("uid", V::Uid(9))]);
+    // as a file stores them: the set's size on the first tile ([0, 0] when not overridden), 2048 on the second
+    let tile = |indices, log2, overridden| {
+        obj(
+            "DataUVTile",
+            vec![
+                ("active", V::Bool(true)),
+                ("description", V::Str("")),
+                ("indices", V::IVec2(indices)),
+                ("label", V::Str("")),
+                ("resolutionLog2", V::IVec2(log2)),
+                ("resolutionOverridden", V::Bool(overridden)),
+            ],
+        )
+    };
     let material = obj(
         "DataMaterial",
         vec![
@@ -34,13 +47,14 @@ fn reads_whether_a_set_is_painted_per_uv_tile() {
             ("stacks", V::List(vec![material_stack])),
             ("uid", V::Uid(2)),
             ("useUVTiles", V::Bool(true)),
-            ("uvTiles", V::List(vec![tile(), tile()])),
+            ("uvTiles", V::List(vec![tile([0, 0], [0, 0], false), tile([1, 0], [11, 11], true)])),
         ],
     );
     let (doc, _) = build(&document(78, obj("DataDocument", vec![("materials", V::List(vec![material]))])));
     let set = &doc.texture_sets[0];
-    assert_eq!((set.uses_uv_tiles, set.uv_tile_entries), (true, 2));
-    assert!(!set.unhandled.iter().any(|u| u.key().contains("UVTiles") || u.key().contains("uvTiles")), "read, not reported as unhandled");
+    let tiles: Vec<_> = set.uv_tiles.iter().map(|t| (t.indices, t.resolution_log2, t.active)).collect();
+    assert_eq!((set.uses_uv_tiles, tiles), (true, vec![([0, 0], None, true), ([1, 0], Some([11, 11]), true)]));
+    assert!(!set.unhandled.iter().any(|u| u.key().contains("UVTile") || u.key().contains("uvTiles")), "read, not reported as unhandled");
 }
 
 #[test]

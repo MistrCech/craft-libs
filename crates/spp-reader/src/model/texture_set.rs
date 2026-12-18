@@ -26,11 +26,24 @@ pub struct ProjectTextureSet {
     pub mesh_maps: Vec<MeshMapRef>,
     /// `useUVTiles`: the set is painted per UV tile (one texture per tile) rather than over UV 0..1.
     pub uses_uv_tiles: bool,
-    /// The number of `uvTiles` entries (per-tile settings; their layout has not been seen yet).
-    pub uv_tile_entries: usize,
+    /// `uvTiles`: the tiles the set paints, with their own settings.
+    pub uv_tiles: Vec<UvTile>,
     /// Fields of the set's own objects (`DataMaterial`, its stack and channel declarations) and of the document
     /// (they apply to every set) that the reader does not handle ([`super::fields`]), with their values.
     pub unhandled: Vec<UnhandledSetting>,
+}
+
+/// One `DataUVTile`: a UV tile a per-tile set paints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UvTile {
+    /// `indices`: the tile's column and row in UV space, [0, 0] being the tile over UV 0..1 (UDIM 1001) and [1, 0] the
+    /// one to its right (1002).
+    pub indices: [i32; 2],
+    /// `resolutionLog2` when `resolutionOverridden`: the tile's own size (11 = 2048); `None` paints it at the set's
+    /// size (the field then holds [0, 0]).
+    pub resolution_log2: Option<[i32; 2]>,
+    /// `active`.
+    pub active: bool,
 }
 
 /// One mesh map slot of a set.

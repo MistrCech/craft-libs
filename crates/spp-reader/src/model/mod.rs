@@ -69,4 +69,4 @@ pub use source::{
 };
 pub use stroke::{ProjectStroke, StoredMat4, StrokeKey, StrokeView, TimelineKey};
 pub use summary::{ContentKind, StackSummary};
-pub use texture_set::{ChannelDecl, MeshMapRef, ProjectTextureSet};
+pub use texture_set::{ChannelDecl, MeshMapRef, ProjectTextureSet, UvTile};
