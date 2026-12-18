@@ -512,4 +512,10 @@ pub(super) static TABLE: &[Entry] = &[
     ("DataTweakInt2", "identifier", Read),
     ("DataTweakInt2", "uid", Ignored("the object's identity; links are resolved through the fields that hold them")),
     ("DataTweakInt2", "value", Read),
+    ("DataUVTile", "active", Read),
+    ("DataUVTile", "description", Ignored("free text")),
+    ("DataUVTile", "indices", Read),
+    ("DataUVTile", "label", Ignored("the tile's name in the UI")),
+    ("DataUVTile", "resolutionLog2", Read),
+    ("DataUVTile", "resolutionOverridden", Read),
 ];

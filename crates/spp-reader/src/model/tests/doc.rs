@@ -28,6 +28,8 @@ pub enum V {
     /// Tag 0x0b (older `channelTypes`).
     UInt(u32),
     Int(i32),
+    /// Tag 0x06.
+    IVec2([i32; 2]),
     Str(&'static str),
 }
 
@@ -105,6 +107,9 @@ fn write(w: &mut DocWriter, v: &V) {
         }
         V::Int(i) => {
             w.raw(&[0x05]).raw(&i.to_le_bytes());
+        }
+        V::IVec2([a, b]) => {
+            w.raw(&[0x06]).raw(&a.to_le_bytes()).raw(&b.to_le_bytes());
         }
         V::Str(s) => {
             w.raw(&[0x10]).raw(&(s.len() as u32).to_le_bytes()).raw(s.as_bytes());
