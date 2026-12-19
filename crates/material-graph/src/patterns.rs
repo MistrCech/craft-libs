@@ -27,7 +27,7 @@ use crate::lcg_rand;
 use crate::math;
 use crate::tex::{ImgRef, Tex};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A guard against runaway programs only: the reference draws them all (ground_sand's grain is 81 cells of eight levels of
 /// quadrants, 1.8 million and more instances; stopping at 2 million left a third of it black, mean 60 off). Measurement "Fx-maps
@@ -171,7 +171,7 @@ struct Raster<'a> {
     background: Option<&'a Tex>,
     clear: [f32; 4],
     stamps: Vec<RasterStamp>,
-    inputs: Vec<(&'a Tex, Option<Rc<Tex>>)>,
+    inputs: Vec<(&'a Tex, Option<Arc<Tex>>)>,
     indices: BTreeMap<(usize, u32), u32>,
     cancel: &'a Cancel,
     full: bool,
@@ -213,25 +213,6 @@ impl Canvas {
         }
     }
 
-    /// One instance onto pixel `i` ([`blend`]).
-    #[inline]
-    fn draw(&mut self, i: usize, value: [f32; 4], brightness: [f32; 4], keep_larger: bool, color: bool) {
-        match self {
-            Canvas::Rgba(t) => {
-                if let Some(p) = t.px.get_mut(i) {
-                    blend(p, value, brightness, keep_larger, color);
-                }
-            }
-            // (grey only when the fx-map isn't in colour)
-            Canvas::Grey(t, _) => {
-                if let Some(p) = t.px.get_mut(i) {
-                    let v = value[0] * brightness[0];
-                    *p = if keep_larger { p.max(v) } else { *p + v };
-                }
-            }
-        }
-    }
-
     /// As an RGBA image.
     pub fn into_tex(self) -> Tex {
         match self {
@@ -268,7 +249,9 @@ struct Walk<'a> {
     color: bool,
     tree_depth: u32,
     /// reduced copies of the images, by image and level
-    mips: BTreeMap<(usize, u32), Option<Rc<Tex>>>,
+    mips: BTreeMap<(usize, u32), Option<Arc<Tex>>>,
+    /// what the CPU canvas has yet to take, in order ([`Walk::flush`])
+    pending: Vec<CpuStamp<'a>>,
 }
 
 /// The distance between repeats per axis for a box of pattern space (x min, x max, y min, y max): its size, or 1 on an axis
@@ -383,6 +366,8 @@ impl<'a> Walk<'a> {
             _ => None,
         };
         if let Some(bg) = scalar(self.function_value(node, "background")?) {
+            // (a new background covers what was drawn before it)
+            self.flush();
             self.target.set_background(bg.clamp(0.0, 1.0));
         }
         if let Some(r) = scalar(self.function_value(node, "roughness")?) {
@@ -540,7 +525,7 @@ impl<'a> Walk<'a> {
             }
             let footprint = (t.w as f32 / (2.0 * hw.abs() * cw as f32)).max(t.h as f32 / (2.0 * hh.abs() * ch as f32));
             let level = mip_level(footprint);
-            self.mips.entry((image_index as usize, level)).or_insert_with(|| mip_of(t, level).map(Rc::new)).clone().map(|mip| (level, mip))
+            self.mips.entry((image_index as usize, level)).or_insert_with(|| mip_of(t, level).map(Arc::new)).clone().map(|mip| (level, mip))
         });
         let raster_image = |raster: &mut Raster<'a>| {
             image.map(|source| {
@@ -576,28 +561,22 @@ impl<'a> Walk<'a> {
                 keep_larger,
             });
         };
-        let image = image.map(|t| image_mip.as_ref().map_or(t, |(_, mip)| mip.as_ref()));
-        let color = self.color;
-        let sample = |px: f32, py: f32| -> Option<[f32; 4]> {
-            let (u, v) = (px - cx, py - cy);
-            let (lx, ly) = ((u * cs - v * sn) / hw, (u * sn + v * cs) / hh);
-            match image {
-                Some(t) if in_box(lx, ly) => {
-                    let (iu, iv) = ((lx + 1.0) * 0.5, (ly + 1.0) * 0.5);
-                    let p = if filter >= 2 {
-                        t.px_at(
-                            ((iv * t.h as f32) as usize).min(t.h.saturating_sub(1)) * t.w + ((iu * t.w as f32) as usize).min(t.w.saturating_sub(1)),
-                        )
-                    } else {
-                        crate::atomic::sample_stepped_bordered(t, iu, iv)
-                    };
-                    Some(if color { p } else { [p[0], p[0], p[0], 1.0] })
-                }
-                Some(_) => None,
-                // in colour the shape is coverage only: the colour is the luminance's, laid over by shape times alpha (measured on
-                // matfinish_brushed_linear's strokes: a colour scaled by the shape too came out 57 steps dark)
-                None => shape(pattern, lx, ly, variation).map(|a| if color { [1.0, 1.0, 1.0, a] } else { [a, a, a, a] }),
-            }
+        let image = image.map(|t| match &image_mip {
+            Some((_, mip)) => StampImage::Mip(mip.clone()),
+            None => StampImage::Input(t),
+        });
+        let stamp = |reach| CpuStamp {
+            reach,
+            centre: [cx, cy],
+            half_size: [hw, hh],
+            rotation: [sn, cs],
+            image,
+            filter,
+            pattern,
+            variation,
+            brightness,
+            keep_larger,
+            color: self.color,
         };
         let [rx0, rx1, ry0, ry1] = self.region;
         let (rw, rh) = (rx1 - rx0, ry1 - ry0);
@@ -626,54 +605,213 @@ impl<'a> Walk<'a> {
                 }
                 return;
             }
-            let Target::Cpu(canvas) = &mut self.target else { return };
-            for y in rows.iter().flat_map(|r| r.0..=r.1) {
-                if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
-                    return;
+            self.pending.push(stamp(Reach::Framed { rows, columns, copies: [kx, ky], region: [rx0, rw, ry0, rh], period: [px_, py_] }));
+        } else {
+            let mut x0 = ((cx - rad_x) * cw as f32).floor() as i64;
+            let mut x1 = ((cx + rad_x) * cw as f32).ceil() as i64;
+            let mut y0 = ((cy - rad_y) * ch as f32).floor() as i64;
+            let mut y1 = ((cy + rad_y) * ch as f32).ceil() as i64;
+            let centre = ((cx * cw as f32) as i64, (cy * ch as f32) as i64);
+            (x0, x1) = (x0.max(centre.0 - MAX_WRAPS * cw), x1.min(centre.0 + MAX_WRAPS * cw));
+            (y0, y1) = (y0.max(centre.1 - MAX_WRAPS * ch), y1.min(centre.1 + MAX_WRAPS * ch));
+            if !self.tile[0] {
+                (x0, x1) = (x0.max(0), x1.min(cw - 1));
+            }
+            if !self.tile[1] {
+                (y0, y1) = (y0.max(0), y1.min(ch - 1));
+            }
+            if let Target::Raster(raster) = &mut self.target {
+                collect(raster, [x0, y0, x1, y1], [0; 4]);
+                return;
+            }
+            self.pending.push(stamp(Reach::Wrapped([x0, y0, x1, y1])));
+        }
+        if self.pending.len() >= PENDING_STAMPS {
+            self.flush();
+        }
+    }
+
+    /// Draws the stamps collected so far onto the CPU canvas ([`draw_stamps`]).
+    fn flush(&mut self) {
+        let stamps = std::mem::take(&mut self.pending);
+        if let Target::Cpu(canvas) = &mut self.target {
+            draw_stamps(canvas, &stamps, self.cancel.as_ref());
+        }
+    }
+}
+
+/// How many stamps the CPU canvas takes at once: enough to share among the threads, few enough to keep in memory.
+const PENDING_STAMPS: usize = 1 << 18;
+
+/// The image a CPU stamp shows: an input, or a reduced copy of one.
+enum StampImage<'a> {
+    Input(&'a Tex),
+    Mip(Arc<Tex>),
+}
+
+/// Where a CPU stamp lands, in the order its pixels take it.
+enum Reach {
+    /// pixel columns x0..=x1 by rows y0..=y1 (x0, y0, x1, y1), each wrapped onto the canvas
+    Wrapped([i64; 4]),
+    /// in a framed region: these rows by these columns of the canvas (ascending, separate, on it), each with every copy
+    /// (x, then y) of the box; the region as x0, width, y0, height, and the distance between copies
+    Framed { rows: Vec<(i64, i64)>, columns: Vec<(i64, i64)>, copies: [std::ops::RangeInclusive<i64>; 2], region: [f32; 4], period: [f32; 2] },
+}
+
+impl Reach {
+    /// Calls `f(first, last)` for runs of canvas rows (of `ch`) that cover every row the stamp reaches.
+    fn rows(&self, ch: i64, mut f: impl FnMut(i64, i64)) {
+        match self {
+            Reach::Wrapped([_, y0, _, y1]) => {
+                if y1 < y0 {
+                } else if y1 - y0 + 1 >= ch {
+                    f(0, ch - 1);
+                } else {
+                    let (a, b) = (y0.rem_euclid(ch), y1.rem_euclid(ch));
+                    if a <= b {
+                        f(a, b);
+                    } else {
+                        f(a, ch - 1);
+                        f(0, b);
+                    }
                 }
-                let v = (y as f32 + 0.5) / ch as f32;
-                let py = if rh > 0.0 { ry0 + v * rh } else { v };
-                for x in columns.iter().flat_map(|r| r.0..=r.1) {
-                    let u = (x as f32 + 0.5) / cw as f32;
-                    let px = if rw > 0.0 { rx0 + u * rw } else { u };
-                    for j in ky.clone() {
-                        for i in kx.clone() {
-                            let Some(a) = sample(px + i as f32 * px_, py + j as f32 * py_) else { continue };
-                            canvas.draw((y * cw + x) as usize, a, brightness, keep_larger, color);
+            }
+            Reach::Framed { rows, .. } => rows.iter().for_each(|&(a, b)| f(a, b)),
+        }
+    }
+}
+
+/// One instance on the CPU canvas, drawn once the program has run up to it ([`Walk::flush`]).
+struct CpuStamp<'a> {
+    reach: Reach,
+    centre: [f32; 2],
+    /// half the pattern's box, signed: a negative size flips it
+    half_size: [f32; 2],
+    /// sine and cosine of minus the rotation
+    rotation: [f32; 2],
+    image: Option<StampImage<'a>>,
+    filter: i32,
+    pattern: i32,
+    variation: f32,
+    brightness: [f32; 4],
+    keep_larger: bool,
+    color: bool,
+}
+
+impl CpuStamp<'_> {
+    /// What the instance shows at a point of pattern space: its image or pattern, in the box it fills; none outside.
+    #[inline]
+    fn sample(&self, px: f32, py: f32) -> Option<[f32; 4]> {
+        let ([cx, cy], [hw, hh], [sn, cs]) = (self.centre, self.half_size, self.rotation);
+        let (u, v) = (px - cx, py - cy);
+        let (lx, ly) = ((u * cs - v * sn) / hw, (u * sn + v * cs) / hh);
+        match &self.image {
+            Some(t) if in_box(lx, ly) => {
+                let t = match t {
+                    StampImage::Input(t) => *t,
+                    StampImage::Mip(t) => t.as_ref(),
+                };
+                let (iu, iv) = ((lx + 1.0) * 0.5, (ly + 1.0) * 0.5);
+                let p = if self.filter >= 2 {
+                    t.px_at(((iv * t.h as f32) as usize).min(t.h.saturating_sub(1)) * t.w + ((iu * t.w as f32) as usize).min(t.w.saturating_sub(1)))
+                } else {
+                    crate::atomic::sample_stepped_bordered(t, iu, iv)
+                };
+                Some(if self.color { p } else { [p[0], p[0], p[0], 1.0] })
+            }
+            Some(_) => None,
+            // in colour the shape is coverage only: the colour is the luminance's, laid over by shape times alpha (measured on
+            // matfinish_brushed_linear's strokes: a colour scaled by the shape too came out 57 steps dark)
+            None => shape(self.pattern, lx, ly, self.variation).map(|a| if self.color { [1.0, 1.0, 1.0, a] } else { [a, a, a, a] }),
+        }
+    }
+
+    /// Calls `put(i, value)` for every pixel of rows `band` the instance shows on, `i` counted from the band's first pixel,
+    /// in the order the instance takes them: rows, then columns, then copies.
+    fn draw_rows(&self, [cw, ch]: [i64; 2], band: &std::ops::Range<i64>, mut put: impl FnMut(usize, [f32; 4])) {
+        match &self.reach {
+            Reach::Wrapped([x0, y0, x1, y1]) => {
+                for y in *y0..=*y1 {
+                    let row = y.rem_euclid(ch);
+                    if !band.contains(&row) {
+                        continue;
+                    }
+                    for x in *x0..=*x1 {
+                        let Some(a) = self.sample((x as f32 + 0.5) / cw as f32, (y as f32 + 0.5) / ch as f32) else { continue };
+                        put(((row - band.start) * cw + x.rem_euclid(cw)) as usize, a);
+                    }
+                }
+            }
+            Reach::Framed { rows, columns, copies: [kx, ky], region: [rx0, rw, ry0, rh], period: [px_, py_] } => {
+                for y in rows.iter().flat_map(|r| r.0.max(band.start)..=r.1.min(band.end - 1)) {
+                    let v = (y as f32 + 0.5) / ch as f32;
+                    let py = if *rh > 0.0 { ry0 + v * rh } else { v };
+                    for x in columns.iter().flat_map(|r| r.0..=r.1) {
+                        let u = (x as f32 + 0.5) / cw as f32;
+                        let px = if *rw > 0.0 { rx0 + u * rw } else { u };
+                        for j in ky.clone() {
+                            for i in kx.clone() {
+                                let Some(a) = self.sample(px + i as f32 * px_, py + j as f32 * py_) else { continue };
+                                put(((y - band.start) * cw + x) as usize, a);
+                            }
                         }
                     }
                 }
             }
-            return;
         }
-        let mut x0 = ((cx - rad_x) * cw as f32).floor() as i64;
-        let mut x1 = ((cx + rad_x) * cw as f32).ceil() as i64;
-        let mut y0 = ((cy - rad_y) * ch as f32).floor() as i64;
-        let mut y1 = ((cy + rad_y) * ch as f32).ceil() as i64;
-        let centre = ((cx * cw as f32) as i64, (cy * ch as f32) as i64);
-        (x0, x1) = (x0.max(centre.0 - MAX_WRAPS * cw), x1.min(centre.0 + MAX_WRAPS * cw));
-        (y0, y1) = (y0.max(centre.1 - MAX_WRAPS * ch), y1.min(centre.1 + MAX_WRAPS * ch));
-        if !self.tile[0] {
-            (x0, x1) = (x0.max(0), x1.min(cw - 1));
-        }
-        if !self.tile[1] {
-            (y0, y1) = (y0.max(0), y1.min(ch - 1));
-        }
-        if let Target::Raster(raster) = &mut self.target {
-            collect(raster, [x0, y0, x1, y1], [0; 4]);
-            return;
-        }
-        let Target::Cpu(canvas) = &mut self.target else { return };
-        for y in y0..=y1 {
-            if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
+    }
+}
+
+/// Draws `stamps` onto `canvas` in their order. Each band of rows goes to a thread, which draws every stamp that reaches it,
+/// in order, onto its own rows: every pixel takes the same draws in the same order as drawn one by one, so the same values.
+fn draw_stamps(canvas: &mut Canvas, stamps: &[CpuStamp<'_>], cancel: Option<&Cancel>) {
+    let (w, h) = canvas.dims();
+    if stamps.is_empty() || w == 0 || h == 0 {
+        return;
+    }
+    let size = [w as i64, h as i64];
+    // a few bands per thread, as stamps may crowd into some of them
+    let rows_per = h.div_ceil((crate::par::helpers() + 1) * 4);
+    // the stamps that reach each band, in order
+    let mut bands: Vec<Vec<u32>> = vec![Vec::new(); h.div_ceil(rows_per)];
+    for (k, s) in stamps.iter().enumerate() {
+        s.reach.rows(size[1], |a, b| {
+            for band in bands.iter_mut().take(b as usize / rows_per + 1).skip(a as usize / rows_per) {
+                if band.last() != Some(&(k as u32)) {
+                    band.push(k as u32);
+                }
+            }
+        });
+    }
+    let each = |first: usize, n: usize, put: &mut dyn FnMut(usize, [f32; 4], &CpuStamp<'_>)| {
+        let b = first / (rows_per * w);
+        let band = (b * rows_per) as i64..(b * rows_per + n / w) as i64;
+        for s in bands.get(b).into_iter().flatten().filter_map(|&k| stamps.get(k as usize)) {
+            if cancel.is_some_and(Cancel::is_cancelled) {
                 return;
             }
-            for x in x0..=x1 {
-                let Some(a) = sample((x as f32 + 0.5) / cw as f32, (y as f32 + 0.5) / ch as f32) else { continue };
-                let i = (y.rem_euclid(ch) * cw + x.rem_euclid(cw)) as usize;
-                canvas.draw(i, a, brightness, keep_larger, color);
-            }
+            s.draw_rows(size, &band, |i, a| put(i, a, s));
         }
+    };
+    match canvas {
+        Canvas::Rgba(t) => crate::par::for_each_run_mut(&mut t.px, rows_per * w, |first, chunk| {
+            let n = chunk.len();
+            each(first, n, &mut |i, a, s| {
+                if let Some(p) = chunk.get_mut(i) {
+                    blend(p, a, s.brightness, s.keep_larger, s.color);
+                }
+            });
+        }),
+        // (grey only when the fx-map isn't in colour)
+        Canvas::Grey(t, _) => crate::par::for_each_run_mut(&mut t.px, rows_per * w, |first, chunk| {
+            let n = chunk.len();
+            each(first, n, &mut |i, a, s| {
+                if let Some(p) = chunk.get_mut(i) {
+                    let v = a[0] * s.brightness[0];
+                    *p = if s.keep_larger { p.max(v) } else { *p + v };
+                }
+            });
+        }),
     }
 }
 
@@ -879,7 +1017,8 @@ pub(crate) fn render_grey(
 }
 
 fn render_on(program: &Graph, ctx: &Context<'_>, seed: u32, images: &[&Tex], canvas: Canvas, frame: Frame) -> Result<Canvas, String> {
-    let walk = walk_program(program, ctx, seed, images, Target::Cpu(canvas), frame)?;
+    let mut walk = walk_program(program, ctx, seed, images, Target::Cpu(canvas), frame)?;
+    walk.flush();
     let Target::Cpu(mut out) = walk.target else { return Err("pattern program has no CPU canvas".into()) };
     if walk.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
         return Err("pattern program was cancelled".into());
@@ -978,6 +1117,7 @@ fn walk_program<'a>(
         state: FnState::default(),
         progs: BTreeMap::new(),
         mips: BTreeMap::new(),
+        pending: Vec::new(),
         seed: seed.wrapping_add(ctx.seed),
         rng: None,
         pos: [0.5, 0.5],
