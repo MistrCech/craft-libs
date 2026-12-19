@@ -4705,10 +4705,22 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
         },
         "dir_warp" | "grad_warp" => match (grey("in"), ins.get("map")) {
             (Some(t), Some(map)) => {
-                let t = pairs(t);
-                let out = if n.kind == "grad_warp" {
+                let slopes = if n.kind == "grad_warp" {
                     let Some(slopes) = ctx.slopes.get(n, map, [s, hs]) else { return Ok(None) };
-                    crate::atomic::grad_warp_along(n, &t, &slopes)
+                    Some(slopes)
+                } else {
+                    None
+                };
+                // the values alone where the alpha is one of 1 or +0 and stays so: what the pairs below give, without them
+                if let Some(slopes) = &slopes
+                    && crate::tex::grey_alpha_ok(t.alpha())
+                    && let (out, true) = crate::atomic::grad_warp_reads(n, t.floats().as_ref(), slopes)
+                {
+                    return Ok(Some(Computed::Grey(after_compute(out, n, s, hs), t.alpha())));
+                }
+                let t = pairs(t);
+                let out = if let Some(slopes) = &slopes {
+                    crate::atomic::grad_warp_along(n, &t, slopes)
                 } else {
                     match (map, map.grey_in()) {
                         (_, Some(m)) => crate::atomic::dir_warp(n, &t, &m),
