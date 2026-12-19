@@ -66,8 +66,17 @@ pub struct Frame {
     images: Option<Vec<Option<usize>>>,
     kids: Vec<Option<Box<Frame>>>,
     run_start: u64,
+    flat: FlatState,
     #[cfg(test)]
     pub(super) counts: Counts,
+}
+
+/// Whether a frame runs its program straight ([`super::flat`]): tried after the second successful run of a binding, so a
+/// frame used for one run doesn't pay for it.
+enum FlatState {
+    Untried(u8),
+    Off,
+    Ready(Box<super::flat::Flat>),
 }
 
 /// How much work a run did, for tests that want to see that it stays small.
@@ -101,6 +110,7 @@ impl Frame {
             images: None,
             kids: (0..kids).map(|_| None).collect(),
             run_start: 0,
+            flat: FlatState::Untried(0),
             #[cfg(test)]
             counts: Counts::default(),
         }
@@ -116,6 +126,7 @@ impl Frame {
     fn new_binding(&mut self) {
         self.clock += CLOCK_STEP;
         self.set_floor(FLOOR_ENV, self.clock);
+        self.flat = FlatState::Untried(0);
     }
 
     fn new_run(&mut self, pos: [f64; 2]) {
@@ -181,8 +192,21 @@ impl Prog {
     /// not computed again.
     pub fn run_bound(&self, env: &FnEnv, pos: [f64; 2], fr: &mut Frame) -> Result<Value, String> {
         fr.new_run(pos);
+        if let FlatState::Ready(flat) = &mut fr.flat {
+            return Ok(flat.run(env, pos));
+        }
         let c = self.code();
-        self.go(c, env, fr)
+        let r = self.go(c, env, fr);
+        if r.is_ok()
+            && let FlatState::Untried(runs) = &mut fr.flat
+        {
+            *runs += 1;
+            if *runs >= 2 || c.flat.is_none() {
+                let flat = c.flat.as_ref().and_then(|shape| super::flat::build(self, c, shape, env, &fr.values, fr.images.as_deref()));
+                fr.flat = flat.map_or(FlatState::Off, |f| FlatState::Ready(Box::new(f)));
+            }
+        }
+        r
     }
 
     /// Run the function with variables and random sequence carried in `state` (read before, updated after).

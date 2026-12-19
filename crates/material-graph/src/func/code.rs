@@ -74,6 +74,16 @@ pub struct Code {
     pub arg_names: Vec<String>,
     /// where each of `Prog::inputs` is bound
     pub input_args: Vec<u32>,
+    /// what a run computes at each pixel, when [`super::flat`] can run it straight
+    pub flat: Option<FlatShape>,
+}
+
+/// The part of a function that changes from pixel to pixel, for a function that can run it straight: no variables, loops,
+/// random numbers, branches or calls, and operations [`super::flat`] does. `order` holds those nodes in order (operands
+/// first), `uniforms` the nodes they read that hold for a whole binding.
+pub struct FlatShape {
+    pub order: Vec<u32>,
+    pub uniforms: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,6 +125,7 @@ pub fn build(p: &Prog) -> Code {
         var_names: Vec::new(),
         arg_names: Vec::new(),
         input_args: Vec::new(),
+        flat: None,
     };
     let mut var_ids: HashMap<&str, u32> = HashMap::new();
     let mut arg_ids: HashMap<&str, u32> = HashMap::new();
@@ -253,8 +264,62 @@ pub fn build(p: &Prog) -> Code {
         }
         c.insts.push(inst);
     }
-
+    c.flat = flat_shape(&c);
     c
+}
+
+/// What [`FlatShape`] says of `c`, if it can run straight.
+fn flat_shape(c: &Code) -> Option<FlatShape> {
+    if *c.floor.get(c.out as usize)? != FLOOR_RUN {
+        return None;
+    }
+    let mut seen = vec![false; c.insts.len()];
+    let (mut order, mut uniforms, mut todo) = (Vec::new(), Vec::new(), vec![c.out]);
+    while let Some(i) = todo.pop() {
+        let mark = seen.get_mut(i as usize)?;
+        if *mark {
+            continue;
+        }
+        *mark = true;
+        match *c.floor.get(i as usize)? {
+            FLOOR_CONST | FLOOR_ENV => {
+                uniforms.push(i);
+                continue;
+            }
+            FLOOR_RUN => {}
+            _ => return None,
+        }
+        let inst = c.insts.get(i as usize)?;
+        if !flat_op(c, inst) {
+            return None;
+        }
+        order.push(i);
+        for j in inst.ins.into_iter().filter(|j| *j != NONE) {
+            // straight means operands first
+            if j >= i {
+                return None;
+            }
+            todo.push(j);
+        }
+    }
+    order.sort_unstable();
+    uniforms.sort_unstable();
+    Some(FlatShape { order, uniforms })
+}
+
+/// Whether [`super::flat`] does what `inst` does at each pixel.
+fn flat_op(c: &Code, inst: &Inst) -> bool {
+    use super::{B, U};
+    match inst.op {
+        Op::Bin(b) => {
+            matches!(b, B::Add | B::Sub | B::Mul | B::Div | B::DivLarge | B::Mod | B::Pow | B::Min | B::Max | B::Atan2 | B::Atan2Approx | B::Step)
+        }
+        Op::Un(u) => !matches!(u, U::Not | U::Length | U::Normalize),
+        Op::Swizzle => c.swizzles.get(inst.x as usize).is_some_and(Option::is_some),
+        Op::Vec(_, int) => !int,
+        Op::Clamp | Op::Lerp | Op::Smooth | Op::SampleGray | Op::SampleColor | Op::Pos => true,
+        _ => false,
+    }
 }
 
 fn plain_mask(mask: &str) -> Option<([u8; 4], u8)> {

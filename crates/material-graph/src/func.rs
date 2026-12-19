@@ -16,6 +16,7 @@
 mod code;
 #[cfg(test)]
 mod differential;
+mod flat;
 #[cfg(test)]
 mod reference;
 mod vm;
