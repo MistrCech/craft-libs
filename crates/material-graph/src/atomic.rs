@@ -448,31 +448,76 @@ pub(crate) fn grad_warp_slopes<M: crate::tex::Texels>(n: &Node, map: &M, size: [
     Image::from_fn_at_raw(w, h, |_, u, v| slopes.sample(u, v))
 }
 
-/// [`grad_warp`] with its slopes read already: [`grad_warp_slopes`] for a result of their size.
-pub(crate) fn grad_warp_along<P: Pixel>(n: &Node, t: &Image<P>, slopes: &Image<[f32; 2]>) -> Image<P> {
-    grad_warp_reads(n, t, slopes).0
+/// How a `grad_warp` reads its input: a pixel moves along its slope by the node's intensity and aspect.
+struct WarpReads {
+    k: f32,
+    aspect: [f32; 2],
+    tile: [bool; 2],
 }
 
-/// [`grad_warp_along`], and whether every position it read at was finite: where all are, an image of one value reads as
-/// that value everywhere (`a + (a - a) * f` is `a` for a weight `f` of 0 to 1), so a grey image's alpha is still its own.
-pub(crate) fn grad_warp_reads<P: Pixel>(n: &Node, t: &Image<P>, slopes: &Image<[f32; 2]>) -> (Image<P>, bool) {
-    let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
-    let k = f("intensity", GRAD_WARP_DEFAULT_INTENSITY) / INTENSITY_SPAN;
-    // the aspect scales the move along each axis (measured: mg_dripping_rust, 0.4967, mean 2.6 to 0.007)
-    let (ax, ay) = (f("aspect_x", 1.0), f("aspect_y", 1.0));
-    let (tx, ty) = (f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5);
+impl WarpReads {
+    fn of(n: &Node) -> WarpReads {
+        let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
+        WarpReads {
+            k: f("intensity", GRAD_WARP_DEFAULT_INTENSITY) / INTENSITY_SPAN,
+            // the aspect scales the move along each axis (measured: mg_dripping_rust, 0.4967, mean 2.6 to 0.007)
+            aspect: [f("aspect_x", 1.0), f("aspect_y", 1.0)],
+            tile: [f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5],
+        }
+    }
+
+    /// Where the pixel at (`u`, `v`) of slope `g` reads.
+    #[inline]
+    fn at(&self, u: f32, v: f32, g: [f32; 2]) -> (f32, f32) {
+        (u + self.k * self.aspect[0] * g[0], v + self.k * self.aspect[1] * g[1])
+    }
+
+    #[inline]
+    fn read<P: Pixel>(&self, t: &Image<P>, u: f32, v: f32) -> P {
+        match self.tile {
+            [true, true] => sample_stepped(t, u, v),
+            [tx, ty] => sample_edge_stepped(t, u, v, tx, ty),
+        }
+    }
+}
+
+/// [`grad_warp`] with its slopes read already: [`grad_warp_slopes`] for a result of their size.
+pub(crate) fn grad_warp_along<P: Pixel>(n: &Node, t: &Image<P>, slopes: &Image<[f32; 2]>) -> Image<P> {
+    let warp = WarpReads::of(n);
+    let _span = prof("grad_warp.reads");
+    Image::from_fn_at(slopes.w, slopes.h, |i, u, v| {
+        // (the result has their size: every index is there)
+        let (u, v) = warp.at(u, v, slopes.px.get(i).copied().unwrap_or_default());
+        warp.read(t, u, v)
+    })
+}
+
+/// [`grad_warp_along`] of the values of a grey image whose alpha is one value everywhere: a bilinear read of one value
+/// at a finite position gives that value (`a + (a - a) * f` is `a` for a weight `f` of 0 to 1), so its alpha stays its
+/// own. Held in `steps` where every value is one ([`crate::tex::grey_from_fn_at`], an alpha of 1 only); `None` when a
+/// position isn't finite.
+pub(crate) fn grad_warp_grey(
+    n: &Node,
+    t: &crate::tex::Grey,
+    slopes: &Image<[f32; 2]>,
+    steps: Option<&crate::tex::Steps>,
+) -> Option<crate::tex::GreyOut> {
+    let warp = WarpReads::of(n);
     let _span = prof("grad_warp.reads");
     let odd = std::sync::atomic::AtomicBool::new(false);
-    let out = Image::from_fn_at(slopes.w, slopes.h, |i, u, v| {
-        // (the result has their size: every index is there)
-        let g = slopes.px.get(i).copied().unwrap_or_default();
-        let (u, v) = (u + k * ax * g[0], v + k * ay * g[1]);
-        if !(u.is_finite() && v.is_finite()) {
-            odd.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if tx && ty { sample_stepped(t, u, v) } else { sample_edge_stepped(t, u, v, tx, ty) }
-    });
-    (out, !odd.into_inner())
+    let out = crate::tex::grey_from_fn_at(
+        slopes.w,
+        slopes.h,
+        |i, u, v| {
+            let (u, v) = warp.at(u, v, slopes.px.get(i).copied().unwrap_or_default());
+            if !(u.is_finite() && v.is_finite()) {
+                odd.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            warp.read(t, u, v)
+        },
+        steps,
+    );
+    (!odd.into_inner()).then_some(out)
 }
 
 /// The background colour of a `transform_matrix` node: what it fades to past an edge that doesn't repeat.

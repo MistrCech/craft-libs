@@ -4712,11 +4712,17 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
                     None
                 };
                 // the values alone where the alpha is one of 1 or +0 and stays so: what the pairs below give, without them
+                // (in the node's steps straight away when its alpha is 1 and nothing moves the result after)
                 if let Some(slopes) = &slopes
                     && crate::tex::grey_alpha_ok(t.alpha())
-                    && let (out, true) = crate::atomic::grad_warp_reads(n, t.floats().as_ref(), slopes)
                 {
-                    return Ok(Some(Computed::Grey(after_compute(out, n, s, hs), t.alpha())));
+                    let a = t.alpha();
+                    let steps = steps.filter(|_| a.to_bits() == 1.0f32.to_bits() && !rolls(n));
+                    match crate::atomic::grad_warp_grey(n, t.floats().as_ref(), slopes, steps) {
+                        Some(crate::tex::GreyOut::Q(q)) => return Ok(Some(Computed::Stepped(q))),
+                        Some(crate::tex::GreyOut::F(out, _)) => return Ok(Some(Computed::Grey(after_compute(out, n, s, hs), a))),
+                        None => {}
+                    }
                 }
                 let t = pairs(t);
                 let out = if let Some(slopes) = &slopes {

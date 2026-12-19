@@ -964,6 +964,44 @@ pub(crate) fn grey_from_fn_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, f32) 
     GreyOut::F(Grey::from_fn_with(w, h, init, f), 1.0)
 }
 
+/// [`Image::from_fn_at`] for a grey image of alpha 1, held in `steps` when every value is one (else as floats): the same
+/// pieces and values, `f` given each pixel's index (counted row by row) and centre.
+pub(crate) fn grey_from_fn_at<F: Fn(usize, f32, f32) -> f32 + Sync>(w: usize, h: usize, f: F, steps: Option<&Steps>) -> GreyOut {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let (w, h) = (w.max(1), h.max(1));
+    if let Some(st) = steps {
+        let off = AtomicBool::new(false);
+        let mut px = vec![0u16; w * h];
+        let rows_per = h.div_ceil(crate::par::helpers() + 1);
+        let cancel = &crate::context::current_cancel();
+        // each column's u once, as in `Image::from_fn_at`
+        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
+        crate::par::for_each_run_mut(&mut px, rows_per * w, |first, chunk| {
+            // (runs are whole rows)
+            for (r, row) in chunk.chunks_mut(w).enumerate() {
+                if crate::context::is_set(cancel) || off.load(Relaxed) {
+                    return;
+                }
+                let v = ((first / w + r) as f32 + 0.5) / h as f32;
+                let start = first + r * w;
+                for ((x, p), &u) in row.iter_mut().enumerate().zip(&us) {
+                    match st.step(san(f(start + x, u, v))) {
+                        Some(q) => *p = q,
+                        None => {
+                            off.store(true, Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        if !off.load(Relaxed) {
+            return GreyOut::Q(Grey16 { w, h, px, div: st.div, alpha: 1.0 });
+        }
+    }
+    GreyOut::F(Grey::from_fn_at(w, h, f), 1.0)
+}
+
 /// Where a kernel puts the pixels `f(u, v)` of its `w` x `h` result: an image of them ([`Image::from_fn`]), or a grey
 /// image in steps ([`grey_from_fn_with`]).
 pub(crate) trait Emit<P> {
