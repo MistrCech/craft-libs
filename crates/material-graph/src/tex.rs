@@ -224,6 +224,21 @@ impl<P: Pixel> Image<P> {
     /// each pixel.
     /// What a pixel gets must not depend on the pixels computed with the same state before it.
     pub fn from_fn_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, f32) -> P + Sync>(w: usize, h: usize, init: I, f: F) -> Image<P> {
+        Image::from_pixels(w, h, init, |state, _, u, v| f(state, u, v).each(san))
+    }
+
+    /// As [`Image::from_fn`], with each pixel's index (counted row by row) too.
+    pub(crate) fn from_fn_at<F: Fn(usize, f32, f32) -> P + Sync>(w: usize, h: usize, f: F) -> Image<P> {
+        Image::from_pixels(w, h, || (), |_, i, u, v| f(i, u, v).each(san))
+    }
+
+    /// As [`Image::from_fn_at`], keeping what `f` gives as it is: values to read back as they came, not an image.
+    pub(crate) fn from_fn_at_raw<F: Fn(usize, f32, f32) -> P + Sync>(w: usize, h: usize, f: F) -> Image<P> {
+        Image::from_pixels(w, h, || (), |_, i, u, v| f(i, u, v))
+    }
+
+    /// The work of [`Image::from_fn_with`]: `f` with the state, index and centre of every pixel, its result kept as it is.
+    fn from_pixels<S, I: Fn() -> S + Sync, F: Fn(&mut S, usize, f32, f32) -> P + Sync>(w: usize, h: usize, init: I, f: F) -> Image<P> {
         let w = w.max(1);
         let h = h.max(1);
         let mut px = vec![P::NONE; w * h];
@@ -231,17 +246,20 @@ impl<P: Pixel> Image<P> {
         // runs once per state), and a cancel check per row
         let rows_per = h.div_ceil(crate::par::helpers() + 1);
         let cancel = &crate::context::current_cancel();
+        // each column's u once (the same division for every row)
+        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
         crate::par::for_each_run_mut(&mut px, rows_per * w, |first, chunk| {
             let mut state = init();
-            for (i, p) in chunk.iter_mut().enumerate() {
-                if i % w == 0 && crate::context::is_set(cancel) {
+            // (runs are whole rows: each starts at a row's first pixel)
+            for (r, row) in chunk.chunks_mut(w).enumerate() {
+                if crate::context::is_set(cancel) {
                     return;
                 }
-                let idx = first + i;
-                let x = idx % w;
-                let y = idx / w;
-                let o = f(&mut state, (x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
-                *p = o.each(san);
+                let v = ((first / w + r) as f32 + 0.5) / h as f32;
+                let start = first + r * w;
+                for ((x, p), &u) in row.iter_mut().enumerate().zip(&us) {
+                    *p = f(&mut state, start + x, u, v);
+                }
             }
         });
         Image { w, h, px }
@@ -372,6 +390,36 @@ pub fn par_map<T: Send + Default + Clone, F: Fn(usize) -> T + Sync>(n: usize, f:
 #[cfg(test)]
 mod fast_path_tests {
     use super::*;
+
+    /// The step of a compiled 16-bit node, found directly, is the one the general path finds, for a spread of values
+    /// across every exponent and around every step (the `--ignored` test below checks every f32).
+    #[test]
+    fn a_compiled_16_bit_step_is_the_formats_own() {
+        let check = |v: f32| {
+            for read_rounding in [false, true] {
+                let st = Steps { read_rounding, fmt: crate::measured::COMPILED_16_BIT, div: crate::measured::STEPS_16 as f32 };
+                assert_eq!(st.step(v), st.step_through_format(v), "{v:e} ({:#x}), read rounding {read_rounding}", v.to_bits());
+            }
+        };
+        (0..=u32::MAX).step_by(4099).map(f32::from_bits).for_each(check);
+        for q in 0..=65536u32 {
+            let v = q as f32 / 65535.0;
+            [v, f32::from_bits(v.to_bits().wrapping_sub(1)), f32::from_bits(v.to_bits() + 1), v - 0.5 / 65535.0, v + 0.5 / 65535.0]
+                .into_iter()
+                .for_each(check);
+        }
+    }
+
+    #[test]
+    #[ignore = "every f32: about a minute"]
+    fn a_compiled_16_bit_step_is_the_formats_own_for_every_f32() {
+        use rayon::prelude::*;
+        for read_rounding in [false, true] {
+            let st = Steps { read_rounding, fmt: crate::measured::COMPILED_16_BIT, div: crate::measured::STEPS_16 as f32 };
+            let bad = (0..=u32::MAX).into_par_iter().filter(|b| st.step(f32::from_bits(*b)) != st.step_through_format(f32::from_bits(*b))).count();
+            assert_eq!(bad, 0, "read rounding {read_rounding}");
+        }
+    }
 
     /// Values around every kind of edge: zeros of both signs, halves, integers, the cast's limits, specials, and a sweep.
     fn edges() -> Vec<f64> {
@@ -791,6 +839,16 @@ impl Steps {
     /// The step of value `v` as the node holds it; `None` when that value is no whole step.
     #[inline]
     pub(crate) fn step(&self, v: f32) -> Option<u16> {
+        // a compiled 16-bit node's format gives its step itself (always a whole one): no second rounding to find it
+        if self.fmt == crate::measured::COMPILED_16_BIT {
+            return Some(if self.read_rounding { crate::ops::read_rounded_16bit_step(v) } else { crate::ops::compiled_16bit_step(v) });
+        }
+        self.step_through_format(v)
+    }
+
+    /// [`Steps::step`] for any format: the value through it, and the step it lands on exactly, if any.
+    #[inline]
+    fn step_through_format(&self, v: f32) -> Option<u16> {
         let v = if self.read_rounding { crate::ops::read_rounded(v) } else { v };
         let v = crate::ops::format_value(v, self.fmt);
         let k = (v * self.div).round();
@@ -878,20 +936,23 @@ pub(crate) fn grey_from_fn_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, f32) 
         let mut px = vec![0u16; w * h];
         let rows_per = h.div_ceil(crate::par::helpers() + 1);
         let cancel = &crate::context::current_cancel();
+        // each column's u once, as in `Image::from_fn_with`
+        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
         crate::par::for_each_run_mut(&mut px, rows_per * w, |first, chunk| {
             let mut state = init();
-            for (i, p) in chunk.iter_mut().enumerate() {
-                if i % w == 0 && (crate::context::is_set(cancel) || off.load(Relaxed)) {
+            // (runs are whole rows)
+            for (r, row) in chunk.chunks_mut(w).enumerate() {
+                if crate::context::is_set(cancel) || off.load(Relaxed) {
                     return;
                 }
-                let idx = first + i;
-                let (x, y) = (idx % w, idx / w);
-                let v = san(f(&mut state, (x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32));
-                match st.step(v) {
-                    Some(q) => *p = q,
-                    None => {
-                        off.store(true, Relaxed);
-                        return;
+                let v = ((first / w + r) as f32 + 0.5) / h as f32;
+                for (p, &u) in row.iter_mut().zip(&us) {
+                    match st.step(san(f(&mut state, u, v))) {
+                        Some(q) => *p = q,
+                        None => {
+                            off.store(true, Relaxed);
+                            return;
+                        }
                     }
                 }
             }

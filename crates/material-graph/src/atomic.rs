@@ -420,10 +420,13 @@ pub(crate) fn dir_warp<P: Pixel, M: crate::tex::Texels>(n: &Node, t: &Image<P>, 
 
 /// A `grad_warp` node: image `t` of pixels `P` moved along the slopes of the luminance of `map`, to `size`.
 pub(crate) fn grad_warp<P: Pixel, M: crate::tex::Texels>(n: &Node, t: &Image<P>, map: &M, size: [usize; 2]) -> Image<P> {
+    grad_warp_along(n, t, &grad_warp_slopes(n, map, size))
+}
+
+/// The slopes a `grad_warp` node moves its input along, as each pixel of its result of `size` reads them: all of the
+/// node that depends on its map, so warps along one map (a chain of them, as slope blurs are) can share them.
+pub(crate) fn grad_warp_slopes<M: crate::tex::Texels>(n: &Node, map: &M, size: [usize; 2]) -> Image<[f32; 2]> {
     let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
-    let k = f("intensity", GRAD_WARP_DEFAULT_INTENSITY) / INTENSITY_SPAN;
-    // the aspect scales the move along each axis (measured: mg_dripping_rust, 0.4967, mean 2.6 to 0.007)
-    let (ax, ay) = (f("aspect_x", 1.0), f("aspect_y", 1.0));
     let (mw, mh) = (map.width(), map.height());
     let (tx, ty) = (f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5);
     let at = |x: usize, y: usize| crate::tex::lum(map.texel(y * mw + x).rgba());
@@ -433,15 +436,29 @@ pub(crate) fn grad_warp<P: Pixel, M: crate::tex::Texels>(n: &Node, t: &Image<P>,
     // keeps the input's edge value (measured: ornament_leaf, whose map is bright on its left edge only: a wrapped
     // slope moved the leaf into the first column, which a later clamped read drew as stripes across the tile).
     let before = |x: usize, n: usize, wrap: bool| if wrap { (x + n - 1) % n } else { x.saturating_sub(1) };
-    let slopes = Tex::from_fn(mw, mh, |u, v| {
+    let _span = prof("grad_warp.slopes");
+    let slopes = Image::<[f32; 2]>::from_fn(mw, mh, |u, v| {
         let (x, y) = (((u * mw as f32) as usize).min(mw - 1), ((v * mh as f32) as usize).min(mh - 1));
         let gx = (at(x, y) - at(before(x, mw, tx), y)) * mw as f32;
         let gy = (at(x, y) - at(x, before(y, mh, ty))) * mh as f32;
-        [gx, gy, 0.0, 0.0]
+        [gx, gy]
     });
+    // each pixel of the result reads them bilinearly at its centre (kept as read: the warp adds them to its position)
     let [w, h] = size;
-    Image::from_fn(w, h, |u, v| {
-        let g = slopes.sample(u, v);
+    Image::from_fn_at_raw(w, h, |_, u, v| slopes.sample(u, v))
+}
+
+/// [`grad_warp`] with its slopes read already: [`grad_warp_slopes`] for a result of their size.
+pub(crate) fn grad_warp_along<P: Pixel>(n: &Node, t: &Image<P>, slopes: &Image<[f32; 2]>) -> Image<P> {
+    let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
+    let k = f("intensity", GRAD_WARP_DEFAULT_INTENSITY) / INTENSITY_SPAN;
+    // the aspect scales the move along each axis (measured: mg_dripping_rust, 0.4967, mean 2.6 to 0.007)
+    let (ax, ay) = (f("aspect_x", 1.0), f("aspect_y", 1.0));
+    let (tx, ty) = (f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5);
+    let _span = prof("grad_warp.reads");
+    Image::from_fn_at(slopes.w, slopes.h, |i, u, v| {
+        // (the result has their size: every index is there)
+        let g = slopes.px.get(i).copied().unwrap_or_default();
         if tx && ty {
             sample_stepped(t, u + k * ax * g[0], v + k * ay * g[1])
         } else {

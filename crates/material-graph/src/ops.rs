@@ -2364,6 +2364,14 @@ pub fn read_rounded(c: f32) -> f32 {
     (crate::tex::floor64(f64::from(c) * STEPS_16 + 0.5) / STEPS_16) as f32
 }
 
+/// The step a read rounded to 16 bits ([`read_rounded`]) keeps through a compiled 16-bit node ([`compiled_16bit_step`]):
+/// its own, a value of whole steps keeps it (the tests check every f32). Below 0 it is 0, above 1 the last step, and a
+/// NaN gives 0, as the node gives them.
+pub fn read_rounded_16bit_step(c: f32) -> u16 {
+    // (NaN stays NaN through the clamp, and casts to 0)
+    crate::tex::floor64(f64::from(c) * STEPS_16 + 0.5).clamp(0.0, STEPS_16) as u16
+}
+
 /// A value through an 8-bit node of a compiled graph, as measured over all 256 levels: to 16 bits to the nearest, to 12 bits
 /// by cutting off, then to 8 bits to the nearest, a tie going down. So 0.5 is 127 / 255, and the switch to the next level
 /// falls 0.5 to 0.5625 of a level up, a saw over 16 levels. Halfway between two levels (the mean of four pixels) goes down
@@ -2378,9 +2386,15 @@ pub fn compiled_8bit(v: f32) -> f32 {
 /// [`compiled_8bit`], cut to 20 bits, then to 16 to the nearest, a tie going down. The error runs from -0.5625 to 0.5 of a step.
 /// Measurement "What nodes hold and how they read".
 pub fn compiled_16bit(v: f32) -> f32 {
+    f32::from(compiled_16bit_step(v)) / STEPS_16 as f32
+}
+
+/// The 16-bit step [`compiled_16bit`] gives `v`: that value is this step over 65535.
+pub fn compiled_16bit_step(v: f32) -> u16 {
     // not negative: the cast cuts off as floor() does (NaN gives 0 either way)
     let fine = (f64::from(v.clamp(0.0, 1.0)) * FINE_16 as f64) as u64;
-    ((STEPS_16 as u64 * fine + FINE_16_TIE_DOWN) >> FINE_16_BITS) as f32 / STEPS_16 as f32
+    // (at most 65535: `fine` is at most 2^20)
+    ((STEPS_16 as u64 * fine + FINE_16_TIE_DOWN) >> FINE_16_BITS) as u16
 }
 
 /// A value through a half-float node of a compiled graph: cut to half precision, not rounded (measured on 0.125..1: the error runs over a

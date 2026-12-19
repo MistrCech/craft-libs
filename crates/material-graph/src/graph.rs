@@ -914,6 +914,52 @@ struct Ctx<'a> {
     plan: Option<&'a PreparedGraph>,
     /// what the host gave this evaluation: its cancel flag, logging, profiler and memory counter
     ec: &'a EvalContext,
+    /// the slopes of the last `grad_warp` of this evaluation, for the next one along the same map
+    slopes: &'a SlopesCache,
+}
+
+/// The slopes the last `grad_warp` of an evaluation read along its map ([`crate::atomic::grad_warp_slopes`]), for the
+/// next warp along the same map: a slope blur warps one image along one map dozens of times, and finding the slopes
+/// was a fifth of each warp.
+#[derive(Default)]
+struct SlopesCache(std::sync::Mutex<Option<Slopes>>);
+
+struct Slopes {
+    /// the map read (held, so no other image can take its place in memory while it is the key)
+    map: Val,
+    tile: [bool; 2],
+    size: [usize; 2],
+    slopes: Arc<crate::tex::Image<[f32; 2]>>,
+}
+
+impl SlopesCache {
+    /// The slopes `grad_warp` node `n` reads along `map` for a result of `size`: the last ones again when they were
+    /// read along this very image (not an equal one), with the same tiling, for the same size. `None` when the map is
+    /// held in no way a warp reads.
+    fn get(&self, n: &Node, map: &Val, size: [usize; 2]) -> Option<Arc<crate::tex::Image<[f32; 2]>>> {
+        let tile = ["tile_x", "tile_y"].map(|k| n.nums.get(k).copied().unwrap_or(1.0) > 0.5);
+        let same = |held: &Val| match (held, map) {
+            (Val::Rgba(a), Val::Rgba(b)) => Arc::ptr_eq(a, b),
+            (Val::Grey(a, x), Val::Grey(b, y)) => Arc::ptr_eq(a, b) && x.to_bits() == y.to_bits(),
+            (Val::Grey16(a), Val::Grey16(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = lock().as_ref().filter(|h| h.tile == tile && h.size == size && same(&h.map)) {
+            return Some(held.slopes.clone());
+        }
+        // (found without the lock: the work runs on the pool, whose threads may evaluate other nodes meanwhile)
+        let slopes = Arc::new(match (map, map.grey_in()) {
+            (_, Some(m)) => crate::atomic::grad_warp_slopes(n, &m, size),
+            (Val::Rgba(m), None) => crate::atomic::grad_warp_slopes(n, m.as_ref(), size),
+            _ => return None,
+        });
+        // (a cancelled evaluation may have left them unfinished)
+        if !crate::context::is_set(&crate::context::current_cancel()) {
+            *lock() = Some(Slopes { map: map.clone(), tile, size, slopes: slopes.clone() });
+        }
+        Some(slopes)
+    }
 }
 
 impl Ctx<'_> {
@@ -1818,6 +1864,7 @@ impl Graph {
         let bound = instance.map(|(instance, _)| instance);
         let gin =
             crate::func::graph_inputs_from(self.nodes.iter().map(|(id, node)| bound.and_then(|instance| instance.nodes.get(id)).unwrap_or(node)));
+        let slopes = SlopesCache::default();
         let ctx = Ctx {
             resident,
             size,
@@ -1832,6 +1879,7 @@ impl Graph {
             instance: bound,
             plan: bound.map(|instance| instance.plan),
             ec,
+            slopes: &slopes,
         };
         let mut outs = self.output_nodes();
         if let Some((_, retained)) = instance {
@@ -1883,6 +1931,7 @@ impl Graph {
         }
         self.check_cycles()?;
         let gin = crate::func::graph_inputs(self);
+        let slopes = SlopesCache::default();
         let ctx = Ctx {
             resident: false,
             size,
@@ -1897,6 +1946,7 @@ impl Graph {
             instance: None,
             plan: None,
             ec,
+            slopes: &slopes,
         };
         let mut cache = Cache::for_graph(self, &[id], false, &ec.live);
         let t = eval_node(self, id, &ctx, &[], &mut cache)?;
@@ -1950,6 +2000,7 @@ impl Graph {
             return r;
         }
         let gin = crate::func::graph_inputs(self);
+        let slopes = SlopesCache::default();
         let ctx = Ctx {
             resident: false,
             size,
@@ -1964,6 +2015,7 @@ impl Graph {
             instance: None,
             plan: None,
             ec,
+            slopes: &slopes,
         };
         // thumbnails are taken the moment a node finishes, so intermediate textures can be freed as soon as every
         // node that reads them is done (a big graph at 4K would not fit in memory otherwise)
@@ -2600,6 +2652,7 @@ fn finish_node(g: &Graph, p: Pending, ctx: &Ctx, ext: &[Option<Val>], cache: &mu
             instance: ctx.instance,
             plan: ctx.plan,
             ec: ctx.ec,
+            slopes: ctx.slopes,
         };
         &node_ctx
     } else {
@@ -3528,6 +3581,7 @@ fn run_sub(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, out: Optio
         instance: None,
         plan: ctx.plan,
         ec: ctx.ec,
+        slopes: ctx.slopes,
     };
     let mut cache = Cache::for_graph(&sub, &[out_id], false, &ctx.ec.live);
     let t = eval_node(&sub, out_id, &c2, &ext, &mut cache)?;
@@ -4652,10 +4706,15 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
         "dir_warp" | "grad_warp" => match (grey("in"), ins.get("map")) {
             (Some(t), Some(map)) => {
                 let t = pairs(t);
-                let out = match (map, map.grey_in()) {
-                    (_, Some(m)) => warp_by(n, &t, &m, [s, hs]),
-                    (Val::Rgba(m), None) => warp_by(n, &t, m.as_ref(), [s, hs]),
-                    _ => return Ok(None),
+                let out = if n.kind == "grad_warp" {
+                    let Some(slopes) = ctx.slopes.get(n, map, [s, hs]) else { return Ok(None) };
+                    crate::atomic::grad_warp_along(n, &t, &slopes)
+                } else {
+                    match (map, map.grey_in()) {
+                        (_, Some(m)) => crate::atomic::dir_warp(n, &t, &m),
+                        (Val::Rgba(m), None) => crate::atomic::dir_warp(n, &t, m.as_ref()),
+                        _ => return Ok(None),
+                    }
                 };
                 Some(from_pairs(after_compute(out, n, s, hs)))
             }
@@ -4757,11 +4816,6 @@ fn from_pairs(t: crate::tex::Image<[f32; 2]>) -> Computed {
         return Computed::Grey(Grey { w: t.w, h: t.h, px }, a);
     }
     Computed::Rgba(crate::tex::Image { w: t.w, h: t.h, px: t.px.iter().map(|p| crate::tex::Pixel::rgba(*p)).collect() })
-}
-
-/// A `dir_warp` or `grad_warp` node on (value, alpha) pairs, moved by `map`.
-fn warp_by<M: crate::tex::Texels>(n: &Node, t: &crate::tex::Image<[f32; 2]>, map: &M, size: [usize; 2]) -> crate::tex::Image<[f32; 2]> {
-    if n.kind == "dir_warp" { crate::atomic::dir_warp(n, t, map) } else { crate::atomic::grad_warp(n, t, map, size) }
 }
 
 /// Whether [`after_compute`] moves the result: a tile offset with a fraction.
