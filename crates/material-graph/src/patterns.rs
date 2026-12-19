@@ -508,14 +508,10 @@ impl<'a> Walk<'a> {
             return;
         }
         // Bin the rotated rectangle, with a pixel of slack for the floating-point edge test.
-        // A square built from the diagonal is much larger for long, thin stamps.
-        let (rad_x, rad_y) = if matches!(self.target, Target::Raster(_)) {
-            let norm = sn * sn + cs * cs;
-            let projected = |a: f32, b: f32, pixels: i64| ((hw * a).abs() + (hh * b).abs()) / norm + 1.0 / pixels as f32;
-            (projected(cs, sn, cw).min(rad), projected(sn, cs, ch).min(rad))
-        } else {
-            (rad, rad)
-        };
+        // A square built from the diagonal is much larger for long, thin stamps (and twice the pixels for a square one).
+        let norm = sn * sn + cs * cs;
+        let projected = |a: f32, b: f32, pixels: i64| ((hw * a).abs() + (hh * b).abs()) / norm + 1.0 / pixels as f32;
+        let (rad_x, rad_y) = (projected(cs, sn, cw).min(rad), projected(sn, cs, ch).min(rad));
         // 0: the pyramid level for the footprint, bilinear. 1: the image itself, bilinear. 2: the image itself, nearest.
         let filter = node.nums.get("image_filter").copied().unwrap_or(0.0).round() as i32;
         // instances come by the thousand and mostly share a level, so a level is made once
@@ -595,7 +591,8 @@ impl<'a> Walk<'a> {
             };
             let (kx, ky) = (copies(cx, rad_x, self.tile[0], rx0, rw, px_), copies(cy, rad_y, self.tile[1], ry0, rh, py_));
             // an instance is often far smaller than the canvas: only the rows and columns its copies can reach
-            let (columns, rows) = (pixels_near(cx, rad_x, kx.clone(), px_, rx0, rw, cw), pixels_near(cy, rad_y, ky.clone(), py_, ry0, rh, ch));
+            let near = [copy_pixels(cx, rad_x, kx.clone(), px_, rx0, rw, cw), copy_pixels(cy, rad_y, ky.clone(), py_, ry0, rh, ch)];
+            let (columns, rows) = (pixels_near(&near[0]), pixels_near(&near[1]));
             if let Target::Raster(raster) = &mut self.target {
                 let repeats = [*kx.start(), *ky.start(), *kx.end(), *ky.end()];
                 for &(y0, y1) in &rows {
@@ -605,7 +602,7 @@ impl<'a> Walk<'a> {
                 }
                 return;
             }
-            self.pending.push(stamp(Reach::Framed { rows, columns, copies: [kx, ky], region: [rx0, rw, ry0, rh], period: [px_, py_] }));
+            self.pending.push(stamp(Reach::Framed { rows, columns, copies: [kx, ky], near, region: [rx0, rw, ry0, rh], period: [px_, py_] }));
         } else {
             let mut x0 = ((cx - rad_x) * cw as f32).floor() as i64;
             let mut x1 = ((cx + rad_x) * cw as f32).ceil() as i64;
@@ -654,8 +651,16 @@ enum Reach {
     /// pixel columns x0..=x1 by rows y0..=y1 (x0, y0, x1, y1), each wrapped onto the canvas
     Wrapped([i64; 4]),
     /// in a framed region: these rows by these columns of the canvas (ascending, separate, on it), each with every copy
-    /// (x, then y) of the box; the region as x0, width, y0, height, and the distance between copies
-    Framed { rows: Vec<(i64, i64)>, columns: Vec<(i64, i64)>, copies: [std::ops::RangeInclusive<i64>; 2], region: [f32; 4], period: [f32; 2] },
+    /// (x, then y) of the box that may reach it, from the columns and rows each copy may reach (`near`, one range per copy
+    /// along x, then y); the region as x0, width, y0, height, and the distance between copies
+    Framed {
+        rows: Vec<(i64, i64)>,
+        columns: Vec<(i64, i64)>,
+        copies: [std::ops::RangeInclusive<i64>; 2],
+        near: [Vec<(i64, i64)>; 2],
+        region: [f32; 4],
+        period: [f32; 2],
+    },
 }
 
 impl Reach {
@@ -679,6 +684,11 @@ impl Reach {
             Reach::Framed { rows, .. } => rows.iter().for_each(|&(a, b)| f(a, b)),
         }
     }
+}
+
+/// The copies in `copies` whose pixels in `near` (one range per copy) hold pixel `at`.
+fn reaching<'n>(copies: &std::ops::RangeInclusive<i64>, near: &'n [(i64, i64)], at: i64) -> impl Iterator<Item = i64> + Clone + 'n {
+    copies.clone().zip(near).filter(move |(_, r)| r.0 <= at && at <= r.1).map(|(k, _)| k)
 }
 
 /// One instance on the CPU canvas, drawn once the program has run up to it ([`Walk::flush`]).
@@ -742,15 +752,17 @@ impl CpuStamp<'_> {
                     }
                 }
             }
-            Reach::Framed { rows, columns, copies: [kx, ky], region: [rx0, rw, ry0, rh], period: [px_, py_] } => {
+            Reach::Framed { rows, columns, copies: [kx, ky], near: [near_x, near_y], region: [rx0, rw, ry0, rh], period: [px_, py_] } => {
+                // (a copy that can't reach a pixel shows nothing on it: skipping it leaves the same draws in the same order)
                 for y in rows.iter().flat_map(|r| r.0.max(band.start)..=r.1.min(band.end - 1)) {
                     let v = (y as f32 + 0.5) / ch as f32;
                     let py = if *rh > 0.0 { ry0 + v * rh } else { v };
+                    let down = reaching(ky, near_y, y);
                     for x in columns.iter().flat_map(|r| r.0..=r.1) {
                         let u = (x as f32 + 0.5) / cw as f32;
                         let px = if *rw > 0.0 { rx0 + u * rw } else { u };
-                        for j in ky.clone() {
-                            for i in kx.clone() {
+                        for j in down.clone() {
+                            for i in reaching(kx, near_x, x) {
                                 let Some(a) = self.sample(px + i as f32 * px_, py + j as f32 * py_) else { continue };
                                 put(((y - band.start) * cw + x) as usize, a);
                             }
@@ -815,26 +827,29 @@ fn draw_stamps(canvas: &mut Canvas, stamps: &[CpuStamp<'_>], cancel: Option<&Can
     }
 }
 
-/// The ascending, separate ranges of pixels (of `n` along an axis) where a box of radius `rad` around `c` may show, for its
-/// copies shifted by `period` times each of `copies`. A pixel's position is `start + (i + 0.5) / n * span` (or without the
-/// start and span when `span` isn't positive). Errs on the side of too many pixels: a pixel just outside is rejected
-/// by the box test itself.
-fn pixels_near(c: f32, rad: f32, copies: std::ops::RangeInclusive<i64>, period: f32, start: f32, span: f32, n: i64) -> Vec<(i64, i64)> {
+/// The pixels (of `n` along an axis, as `(first, last)`, empty when first > last) where a box of radius `rad` around `c` may
+/// show, for each of its copies shifted by `period` times each of `copies`, in their order. A pixel's position is
+/// `start + (i + 0.5) / n * span` (or without the start and span when `span` isn't positive). Errs on the side of too many
+/// pixels: a pixel just outside is rejected by the box test itself.
+fn copy_pixels(c: f32, rad: f32, copies: std::ops::RangeInclusive<i64>, period: f32, start: f32, span: f32, n: i64) -> Vec<(i64, i64)> {
     let margin = rad * 1e-3 + 1e-3;
     let index = |at: f32| if span > 0.0 { (at - start) / span * n as f32 - 0.5 } else { at * n as f32 - 0.5 };
-    let mut ranges: Vec<(i64, i64)> = Vec::new();
-    for k in copies {
-        let (lo, hi) = (index(c - k as f32 * period - rad - margin), index(c - k as f32 * period + rad + margin));
-        // not a number: no telling, so all of them; `as` saturates
-        let (first, last) = if lo.is_nan() || hi.is_nan() {
-            (0, n - 1)
-        } else {
-            ((lo.floor() as i64).saturating_sub(1).max(0), (hi.ceil() as i64).saturating_add(1).min(n - 1))
-        };
-        if first <= last {
-            ranges.push((first, last));
-        }
-    }
+    copies
+        .map(|k| {
+            let (lo, hi) = (index(c - k as f32 * period - rad - margin), index(c - k as f32 * period + rad + margin));
+            // not a number: no telling, so all of them; `as` saturates
+            if lo.is_nan() || hi.is_nan() {
+                (0, n - 1)
+            } else {
+                ((lo.floor() as i64).saturating_sub(1).max(0), (hi.ceil() as i64).saturating_add(1).min(n - 1))
+            }
+        })
+        .collect()
+}
+
+/// The ascending, separate ranges of pixels that the ranges of [`copy_pixels`] cover.
+fn pixels_near(per_copy: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut ranges: Vec<(i64, i64)> = per_copy.iter().copied().filter(|r| r.0 <= r.1).collect();
     ranges.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
     for r in ranges {
@@ -1139,7 +1154,7 @@ fn walk_program<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::pixels_near;
+    use super::{copy_pixels, pixels_near};
 
     #[test]
     fn pixels_near_covers_every_pixel_a_box_reaches() {
@@ -1155,7 +1170,8 @@ mod tests {
             let (start, span) = (next() * 2.0 - 1.0, if next() < 0.2 { 0.0 } else { next() * 2.0 + 1e-3 });
             let n = 1 + (next() * 300.0) as i64;
             let (k0, k1) = ((c - rad).floor() as i64, (c + rad).floor() as i64);
-            let ranges = pixels_near(c, rad, k0..=k1, 1.0, start, span, n);
+            let per_copy = copy_pixels(c, rad, k0..=k1, 1.0, start, span, n);
+            let ranges = pixels_near(&per_copy);
             assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0), "{ranges:?}");
             assert!(ranges.iter().all(|r| 0 <= r.0 && r.0 <= r.1 && r.1 < n), "{ranges:?}");
             for i in 0..n {
@@ -1166,6 +1182,10 @@ mod tests {
                     !hit || ranges.iter().any(|r| r.0 <= i && i <= r.1),
                     "pixel {i} of {n} at {p}: c {c} rad {rad} start {start} span {span} {ranges:?}"
                 );
+                for (k, r) in (k0..=k1).zip(&per_copy) {
+                    let hit = (p + k as f32 - c).abs() <= rad;
+                    assert!(!hit || (r.0 <= i && i <= r.1), "pixel {i} of {n} at {p}, copy {k}: c {c} rad {rad} {r:?}");
+                }
             }
         }
     }
