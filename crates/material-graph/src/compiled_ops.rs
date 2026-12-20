@@ -101,38 +101,37 @@ pub fn compute(kind: &str, id: u32, n: &Node, ins: &BTreeMap<String, Rc<Tex>>, s
             // leather_strip #546, 512 x 128, falls off over 112.57/256 of the height down; pipe_rack #47, 256 x 32, over 32/256 of the
             // width across)
             let (ax, ay) = (f("aspect_x", 1.0), f("aspect_y", 1.0) * t.h as f32 / t.w as f32);
-            let field = NearestField::new(
-                t.w,
-                t.h,
-                |x, y| t.px_at(y * t.w + x)[0] >= DISTANCE_SET_FROM,
-                ax,
-                ay,
-                [f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5],
-            );
+            let columns = NearestColumns::new(t.w, t.h, |x, y| t.px_at(y * t.w + x)[0] >= DISTANCE_SET_FROM, f("tile_y", 1.0) > 0.5);
+            let (ax2, ay2, tile_x) = (aspect_weight(ax), aspect_weight(ay), f("tile_x", 1.0) > 0.5);
             let source = ins.get("source").map(|r| r.as_ref());
             let fade = f("fade", 0.0) > 0.5;
             let mut out = Tex::solid(t.w, t.h, [0.0, 0.0, 0.0, 1.0]);
-            for y in 0..t.h {
-                for x in 0..t.w {
-                    let Some((d2, nx, ny)) = field.at(x, y) else { continue };
-                    let d = d2.sqrt();
-                    let falloff = if reach > 0.0 { (1.0 - d / reach).clamp(0.0, 1.0) } else { f32::from(u8::from(d2 == 0.0)) };
-                    let v = match source {
-                        None => [falloff, falloff, falloff, 1.0],
-                        Some(s) => {
-                            let c = s.px_at((ny * s.h / t.h) * s.w + nx * s.w / t.w);
-                            if fade {
-                                [c[0] * falloff, c[1] * falloff, c[2] * falloff, c[3]]
-                            } else if d < reach || d2 == 0.0 {
-                                c
-                            } else {
-                                [0.0, 0.0, 0.0, 1.0]
+            let w = t.w.max(1);
+            crate::tex::par_rows(&mut out.px, w, |first, piece| {
+                let mut scratch = RowScratch::default();
+                let mut cells = vec![None; w];
+                for (r, row) in piece.chunks_mut(w).enumerate() {
+                    columns.row(first / w + r, ax2, ay2, tile_x, &mut scratch, &mut cells);
+                    for (p, &cell) in row.iter_mut().zip(&cells) {
+                        let Some((d2, nx, ny)) = cell else { continue };
+                        let d = d2.sqrt();
+                        let falloff = if reach > 0.0 { (1.0 - d / reach).clamp(0.0, 1.0) } else { f32::from(u8::from(d2 == 0.0)) };
+                        *p = match source {
+                            None => [falloff, falloff, falloff, 1.0],
+                            Some(s) => {
+                                let c = s.px_at((ny * s.h / t.h) * s.w + nx * s.w / t.w);
+                                if fade {
+                                    [c[0] * falloff, c[1] * falloff, c[2] * falloff, c[3]]
+                                } else if d < reach || d2 == 0.0 {
+                                    c
+                                } else {
+                                    [0.0, 0.0, 0.0, 1.0]
+                                }
                             }
-                        }
-                    };
-                    out.set_px(y * t.w + x, v);
+                        };
+                    }
                 }
-            }
+            });
             out
         }
         "normal_map" => {
@@ -262,109 +261,185 @@ fn texel_lerp(t: &Tex, x: f32, y: f32) -> [f32; 4] {
     [mix(a[0], b[0], c[0], d[0]), mix(a[1], b[1], c[1], d[1]), mix(a[2], b[2], c[2], d[2]), mix(a[3], b[3], c[3], d[3])]
 }
 
+/// Columns per band of `NearestColumns`: a band's row is a few cache lines of the mask and of the band.
+const NEAREST_BAND: usize = 32;
+/// In `NearestColumns`: a column without a set pixel, and while it is built, no set pixel yet.
+const NO_PIXEL: u32 = u32::MAX;
+
+/// How much a pixel along an axis weighs in a squared distance: the aspect divides, and at 0 an axis doesn't reach across at all.
+fn aspect_weight(a: f32) -> f32 {
+    1.0 / (a * a).max(ASPECT_FLOOR_SQ)
+}
+
+/// The first pass of exact Euclidean distances: for every pixel, how many rows away (wrapped when the axis repeats) the nearest
+/// set pixel of its column is, and that pixel's row. Kept in bands of `NEAREST_BAND` columns, row by row within a band, so that
+/// the mask is read along its rows and a row of the second pass is a few runs of memory.
+struct NearestColumns {
+    w: usize,
+    /// per band, row by row: (distance in rows, row), `NO_PIXEL` when the column has no set pixel
+    bands: Vec<Vec<(u32, u32)>>,
+}
+
+/// What `NearestColumns::row` reuses from row to row.
+#[derive(Default)]
+struct RowScratch {
+    /// per column: the weighted squared distance down the column and the row of its nearest set pixel
+    column: Vec<Option<(f32, u32)>>,
+    site: Vec<usize>,
+    from: Vec<f32>,
+}
+
+impl NearestColumns {
+    fn new(w: usize, h: usize, set: impl Fn(usize, usize) -> bool + Sync, tile_y: bool) -> NearestColumns {
+        let bands = crate::tex::par_map(w.div_ceil(NEAREST_BAND), |b| {
+            let x0 = b * NEAREST_BAND;
+            let bw = NEAREST_BAND.min(w.saturating_sub(x0)).max(1);
+            // from the bottom up: in .1 the first set pixel at or below each row; the lowest set pixel of each column
+            let mut cells = vec![(NO_PIXEL, NO_PIXEL); bw * h];
+            let mut mask = vec![false; bw * h];
+            let (mut next, mut last) = (vec![NO_PIXEL; bw], vec![NO_PIXEL; bw]);
+            for (y, (cell_row, mask_row)) in cells.chunks_mut(bw).zip(mask.chunks_mut(bw)).enumerate().rev() {
+                for (j, ((cell, m), (n, l))) in cell_row.iter_mut().zip(mask_row).zip(next.iter_mut().zip(last.iter_mut())).enumerate() {
+                    if set(x0 + j, y) {
+                        *m = true;
+                        *n = y as u32;
+                        if *l == NO_PIXEL {
+                            *l = y as u32;
+                        }
+                    }
+                    cell.1 = *n;
+                }
+            }
+            // then down: the last set pixel above each row; past the last or first set pixel the nearest one is across the
+            // edge, or else very far
+            let first = next;
+            let (h64, far) = (h as u64, u64::MAX / 4);
+            let mut above = vec![NO_PIXEL; bw];
+            for (y, (cell_row, mask_row)) in cells.chunks_mut(bw).zip(mask.chunks(bw)).enumerate() {
+                let y64 = y as u64;
+                for (((cell, &m), up), (&top, &bottom)) in cell_row.iter_mut().zip(mask_row).zip(above.iter_mut()).zip(first.iter().zip(&last)) {
+                    if top == NO_PIXEL {
+                        continue;
+                    }
+                    let below = match cell.1 {
+                        NO_PIXEL if tile_y => (u64::from(top) + h64 - y64, top),
+                        NO_PIXEL => (far, top),
+                        r => (u64::from(r) - y64, r),
+                    };
+                    let over = match *up {
+                        NO_PIXEL if tile_y => (y64 + h64 - u64::from(bottom), bottom),
+                        NO_PIXEL => (far, top),
+                        r => (y64 - u64::from(r), r),
+                    };
+                    let (g, row) = if over.0 < below.0 { over } else { below };
+                    *cell = (g as u32, row);
+                    if m {
+                        *up = y as u32;
+                    }
+                }
+            }
+            cells
+        });
+        NearestColumns { w, bands }
+    }
+
+    /// The second pass for row `y`: the lower envelope of parabolas along the row, over three periods so that the nearest pixel
+    /// may lie across the wrap (one when the axis doesn't repeat). Into `out`, per pixel of the row: squared distance and the
+    /// nearest set pixel, `None` everywhere when the mask has none.
+    fn row(&self, y: usize, ax2: f32, ay2: f32, tile_x: bool, scratch: &mut RowScratch, out: &mut [Option<(f32, usize, usize)>]) {
+        let w = self.w;
+        let RowScratch { column, site, from } = scratch;
+        column.clear();
+        for (b, band) in self.bands.iter().enumerate() {
+            let bw = NEAREST_BAND.min(w.saturating_sub(b * NEAREST_BAND)).max(1);
+            for &(g, row) in band.get(y * bw..(y + 1) * bw).unwrap_or_default() {
+                column.push((g != NO_PIXEL).then(|| ((u64::from(g) * u64::from(g)) as f32 * ay2, row)));
+            }
+        }
+        let height = |i: usize| column.get(i % w).copied().flatten().map(|(hi, _)| hi);
+        // parabolas at x + k w with height g^2, k = -1, 0, 1; without repeating only those of k = 0
+        let (n, base) = if tile_x { (3 * w, 0) } else { (2 * w, w) };
+        site.clear();
+        site.resize(n, 0);
+        from.clear();
+        from.resize(n, 0.0);
+        let mut top = 0usize;
+        let mut any = false;
+        let site_at = |site: &[usize], k: usize| site.get(k).copied().unwrap_or(0);
+        let from_at = |from: &[f32], k: usize| from.get(k).copied().unwrap_or(f32::NEG_INFINITY);
+        let put = |v: &mut [usize], k: usize, x: usize| {
+            if let Some(e) = v.get_mut(k) {
+                *e = x;
+            }
+        };
+        for i in base..n {
+            let Some(hi) = height(i) else { continue };
+            if !any {
+                any = true;
+                put(site, 0, i);
+                if let Some(e) = from.first_mut() {
+                    *e = f32::NEG_INFINITY;
+                }
+                continue;
+            }
+            let cross = |p: usize| {
+                let hp = height(p).unwrap_or(0.0);
+                let (pf, qf) = (p as f32, i as f32);
+                (hi - hp + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))
+            };
+            let mut s = cross(site_at(site, top));
+            while s <= from_at(from, top) && top > 0 {
+                top -= 1;
+                s = cross(site_at(site, top));
+            }
+            if s <= from_at(from, top) {
+                put(site, top, i);
+            } else {
+                top += 1;
+                put(site, top, i);
+                if let Some(e) = from.get_mut(top) {
+                    *e = s;
+                }
+            }
+        }
+        if !any {
+            out.fill(None);
+            return;
+        }
+        let mut k = 0;
+        for (x, cell) in out.iter_mut().enumerate() {
+            let q = (x + w) as f32;
+            while k < top && from.get(k + 1).is_some_and(|&f| f < q) {
+                k += 1;
+            }
+            let i = site_at(site, k);
+            *cell = column.get(i % w).copied().flatten().map(|(hi, row)| {
+                let dx = q - i as f32;
+                (ax2 * dx * dx + hi, i % w, row as usize)
+            });
+        }
+    }
+}
+
 /// The nearest set pixel of a mask for every pixel, with a distance that may weigh the axes differently, across the edges on
 /// the axes that repeat.
+#[cfg(test)]
 struct NearestField {
     w: usize,
     /// Per pixel: squared distance and the nearest set pixel; `None` everywhere when no pixel is set.
     cells: Vec<Option<(f32, usize, usize)>>,
 }
 
+#[cfg(test)]
 impl NearestField {
-    /// Exact Euclidean distances in two passes: along each column, then the lower envelope of parabolas along each
-    /// row, over three periods so that the nearest pixel may lie across the wrap (one when the axis doesn't repeat).
     fn new(w: usize, h: usize, set: impl Fn(usize, usize) -> bool + Sync, ax: f32, ay: f32, tile: [bool; 2]) -> NearestField {
-        // for each column: distance (in rows, wrapped) to the nearest set pixel and that pixel's row
-        let columns: Vec<Vec<Option<(usize, usize)>>> = crate::tex::par_map(w, |x| {
-            let rows: Vec<usize> = (0..h).filter(|&y| set(x, y)).collect();
-            let Some((&first, &last)) = rows.first().zip(rows.last()) else { return vec![None; h] };
-            let mut out = vec![None; h];
-            let mut next = 0;
-            for (y, cell) in out.iter_mut().enumerate() {
-                while rows.get(next).is_some_and(|&r| r < y) {
-                    next += 1;
-                }
-                // past the last or first set pixel the nearest one is across the edge, or else very far
-                let far = (usize::MAX / 4, first);
-                let below = rows.get(next).copied().map_or(if tile[1] { (first + h - y, first) } else { far }, |r| (r - y, r));
-                let above = if let Some(&r) = next.checked_sub(1).and_then(|i| rows.get(i)) {
-                    (y - r, r)
-                } else if tile[1] {
-                    (y + h - last, last)
-                } else {
-                    far
-                };
-                *cell = Some(if above.0 < below.0 { above } else { below });
-            }
-            out
-        });
-        // the aspect divides: at 0 an axis doesn't reach across at all
-        let weight = |a: f32| 1.0 / (a * a).max(ASPECT_FLOOR_SQ);
-        let (ax2, ay2) = (weight(ax), weight(ay));
-        let rows: Vec<Vec<Option<(f32, usize, usize)>>> = crate::tex::par_map(h, |y| {
-            // parabolas at x + k w with height g^2, k = -1, 0, 1; without repeating only those of k = 0
-            let (n, base) = if tile[0] { (3 * w, 0) } else { (2 * w, w) };
-            let mut site = vec![0usize; n];
-            let mut from = vec![0f32; n];
-            let mut top = 0usize;
-            let mut any = false;
-            let column = |i: usize| columns.get(i % w).and_then(|c| c.get(y)).copied().flatten();
-            let height = |i: usize| column(i).map(|(g, _)| (g * g) as f32 * ay2);
-            let site_at = |site: &[usize], k: usize| site.get(k).copied().unwrap_or(0);
-            let from_at = |from: &[f32], k: usize| from.get(k).copied().unwrap_or(f32::NEG_INFINITY);
-            let put = |v: &mut [usize], k: usize, x: usize| {
-                if let Some(e) = v.get_mut(k) {
-                    *e = x;
-                }
-            };
-            for i in base..n {
-                let Some(hi) = height(i) else { continue };
-                if !any {
-                    any = true;
-                    put(&mut site, 0, i);
-                    if let Some(e) = from.first_mut() {
-                        *e = f32::NEG_INFINITY;
-                    }
-                    continue;
-                }
-                let cross = |p: usize| {
-                    let hp = height(p).unwrap_or(0.0);
-                    let (pf, qf) = (p as f32, i as f32);
-                    (hi - hp + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))
-                };
-                let mut s = cross(site_at(&site, top));
-                while s <= from_at(&from, top) && top > 0 {
-                    top -= 1;
-                    s = cross(site_at(&site, top));
-                }
-                if s <= from_at(&from, top) {
-                    put(&mut site, top, i);
-                } else {
-                    top += 1;
-                    put(&mut site, top, i);
-                    if let Some(e) = from.get_mut(top) {
-                        *e = s;
-                    }
-                }
-            }
-            if !any {
-                return vec![None; w];
-            }
-            let mut k = 0;
-            (0..w)
-                .map(|x| {
-                    let q = (x + w) as f32;
-                    while k < top && from.get(k + 1).is_some_and(|&f| f < q) {
-                        k += 1;
-                    }
-                    let i = site_at(&site, k);
-                    let (g, row) = column(i)?;
-                    let dx = q - i as f32;
-                    Some((ax2 * dx * dx + (g * g) as f32 * ay2, i % w, row))
-                })
-                .collect()
-        });
-        NearestField { w, cells: rows.into_iter().flatten().collect() }
+        let columns = NearestColumns::new(w, h, set, tile[1]);
+        let mut cells = vec![None; w * h];
+        let mut scratch = RowScratch::default();
+        for (y, row) in cells.chunks_mut(w.max(1)).enumerate() {
+            columns.row(y, aspect_weight(ax), aspect_weight(ay), tile[0], &mut scratch, row);
+        }
+        NearestField { w, cells }
     }
 
     /// Squared distance and the nearest set pixel of pixel (x, y).
@@ -525,6 +600,134 @@ mod tests {
         let t = &Graph::parse(g).unwrap_or_else(|e| panic!("{e}")).evaluate(Some(64)).unwrap()["o"];
         assert_eq!((t.w, t.h), (64, 16));
         assert!((t.px[2 * 64 + 10][0] - 0.5).abs() < 1e-5, "{:?}", t.px[2 * 64 + 10]);
+    }
+
+    /// The field as it was computed before `NearestColumns` (column vectors, then each row reading them), kept to check that
+    /// the faster passes give the same bits.
+    fn reference_field(
+        w: usize,
+        h: usize,
+        set: impl Fn(usize, usize) -> bool + Sync,
+        ax: f32,
+        ay: f32,
+        tile: [bool; 2],
+    ) -> Vec<Option<(f32, usize, usize)>> {
+        // for each column: distance (in rows, wrapped) to the nearest set pixel and that pixel's row
+        let columns: Vec<Vec<Option<(usize, usize)>>> = crate::tex::par_map(w, |x| {
+            let rows: Vec<usize> = (0..h).filter(|&y| set(x, y)).collect();
+            let Some((&first, &last)) = rows.first().zip(rows.last()) else { return vec![None; h] };
+            let mut out = vec![None; h];
+            let mut next = 0;
+            for (y, cell) in out.iter_mut().enumerate() {
+                while rows.get(next).is_some_and(|&r| r < y) {
+                    next += 1;
+                }
+                // past the last or first set pixel the nearest one is across the edge, or else very far
+                let far = (usize::MAX / 4, first);
+                let below = rows.get(next).copied().map_or(if tile[1] { (first + h - y, first) } else { far }, |r| (r - y, r));
+                let above = if let Some(&r) = next.checked_sub(1).and_then(|i| rows.get(i)) {
+                    (y - r, r)
+                } else if tile[1] {
+                    (y + h - last, last)
+                } else {
+                    far
+                };
+                *cell = Some(if above.0 < below.0 { above } else { below });
+            }
+            out
+        });
+        // the aspect divides: at 0 an axis doesn't reach across at all
+        let weight = |a: f32| 1.0 / (a * a).max(ASPECT_FLOOR_SQ);
+        let (ax2, ay2) = (weight(ax), weight(ay));
+        let rows: Vec<Vec<Option<(f32, usize, usize)>>> = crate::tex::par_map(h, |y| {
+            // parabolas at x + k w with height g^2, k = -1, 0, 1; without repeating only those of k = 0
+            let (n, base) = if tile[0] { (3 * w, 0) } else { (2 * w, w) };
+            let mut site = vec![0usize; n];
+            let mut from = vec![0f32; n];
+            let mut top = 0usize;
+            let mut any = false;
+            let column = |i: usize| columns.get(i % w).and_then(|c| c.get(y)).copied().flatten();
+            let height = |i: usize| column(i).map(|(g, _)| (g * g) as f32 * ay2);
+            let site_at = |site: &[usize], k: usize| site.get(k).copied().unwrap_or(0);
+            let from_at = |from: &[f32], k: usize| from.get(k).copied().unwrap_or(f32::NEG_INFINITY);
+            let put = |v: &mut [usize], k: usize, x: usize| {
+                if let Some(e) = v.get_mut(k) {
+                    *e = x;
+                }
+            };
+            for i in base..n {
+                let Some(hi) = height(i) else { continue };
+                if !any {
+                    any = true;
+                    put(&mut site, 0, i);
+                    if let Some(e) = from.first_mut() {
+                        *e = f32::NEG_INFINITY;
+                    }
+                    continue;
+                }
+                let cross = |p: usize| {
+                    let hp = height(p).unwrap_or(0.0);
+                    let (pf, qf) = (p as f32, i as f32);
+                    (hi - hp + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))
+                };
+                let mut s = cross(site_at(&site, top));
+                while s <= from_at(&from, top) && top > 0 {
+                    top -= 1;
+                    s = cross(site_at(&site, top));
+                }
+                if s <= from_at(&from, top) {
+                    put(&mut site, top, i);
+                } else {
+                    top += 1;
+                    put(&mut site, top, i);
+                    if let Some(e) = from.get_mut(top) {
+                        *e = s;
+                    }
+                }
+            }
+            if !any {
+                return vec![None; w];
+            }
+            let mut k = 0;
+            (0..w)
+                .map(|x| {
+                    let q = (x + w) as f32;
+                    while k < top && from.get(k + 1).is_some_and(|&f| f < q) {
+                        k += 1;
+                    }
+                    let i = site_at(&site, k);
+                    let (g, row) = column(i)?;
+                    let dx = q - i as f32;
+                    Some((ax2 * dx * dx + (g * g) as f32 * ay2, i % w, row))
+                })
+                .collect()
+        });
+        rows.into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn the_banded_passes_give_the_bits_of_the_column_vectors() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for (w, h) in [(1, 1), (1, 7), (9, 1), (33, 5), (37, 23), (64, 16), (100, 70), (70, 100)] {
+            for density in [0u64, 1, 5, 30, 90] {
+                let mask: Vec<bool> = (0..w * h).map(|_| next() % 100 < density).collect();
+                let set = |x: usize, y: usize| mask.get(y * w + x).copied().unwrap_or(false);
+                for (ax, ay) in [(1.0, 1.0), (0.5, 2.0), (0.37, 1.9), (0.0, 1.0), (1.0, 0.25)] {
+                    for tile in [[true, true], [true, false], [false, true], [false, false]] {
+                        let got = NearestField::new(w, h, set, ax, ay, tile).cells;
+                        let want = reference_field(w, h, set, ax, ay, tile);
+                        let bits = |c: &[Option<(f32, usize, usize)>]| c.iter().map(|c| c.map(|(d, x, y)| (d.to_bits(), x, y))).collect::<Vec<_>>();
+                        assert_eq!(bits(&got), bits(&want), "{w} x {h}, {density}%, aspect {ax} {ay}, tile {tile:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
