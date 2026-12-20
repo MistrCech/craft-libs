@@ -4959,6 +4959,14 @@ fn compute_resident_color(id: u32, n: &Node, ins: &BTreeMap<String, NodeValue>, 
             (crate::tex::grey_alpha_ok(alpha) && image.px.iter().all(|p| p[3].to_bits() == alpha.to_bits())).then_some(alpha)
         }
     };
+    if n.kind == "transform_matrix"
+        && let Some(source) = input("in")
+        && let Some(doublings) = crate::atomic::resident_doublings(n, color_input_size(source), [ctx.size, ctx.height], format)
+        && !matches!(source, ColorInput::Grey(_))
+    {
+        let tile = ["tile_x", "tile_y"].map(|key| number(key, 1.0) > 0.5);
+        return resident_color_doublings(id, n, source, doublings, tile, binary_alpha(source), ctx);
+    }
     let pass = if n.kind == "grayscale_conversion" {
         let Some(source) = input("in") else { return Ok(None) };
         let weights = [number("r", 0.3), number("g", 0.59), number("b", 0.11), number("a", 0.0)];
@@ -5038,6 +5046,46 @@ fn compute_resident_color(id: u32, n: &Node, ins: &BTreeMap<String, NodeValue>, 
         ResidentColorOutput::Grey(image) => NodeValue::Device(Arc::new(DeviceValue { image, host: OnceLock::new() })),
         ResidentColorOutput::Color(image) => NodeValue::DeviceColor(Arc::new(DeviceColorValue { image, host: OnceLock::new() })),
     }))
+}
+
+fn color_input_size(input: ColorInput<'_>) -> [usize; 2] {
+    match input {
+        ColorInput::Grey(image) => {
+            let (w, h, ..) = image.info();
+            [w, h]
+        }
+        ColorInput::Host(image) => [image.w, image.h],
+        ColorInput::Device(image) => [image.w, image.h],
+    }
+}
+
+/// A compiled transform that only enlarges by doubling ([`crate::atomic::resident_doublings`]), one GPU pass per doubling.
+fn resident_color_doublings(
+    id: u32,
+    n: &Node,
+    source: ColorInput<'_>,
+    [across, down]: [u32; 2],
+    tile: [bool; 2],
+    alpha: Option<f32>,
+    ctx: &Ctx<'_>,
+) -> Result<Option<NodeValue>, Error> {
+    let Some(accelerator) = &ctx.ec.accelerator else { return Ok(None) };
+    let mut held: Option<ResidentColor16> = None;
+    for step in 0..across.max(down) {
+        let source = held.as_ref().map_or(source, ColorInput::Device);
+        let pass = ResidentColorPass::Doubling { source, axes: [step < across, step < down], tile, alpha };
+        let result = accelerator.resident_color(pass, &ctx.ec.cancel);
+        if ctx.ec.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let Some(ResidentColorOutput::Color(image)) = result.map_err(|reason| Error::BadParam(id, reason))? else { return Ok(None) };
+        held = Some(image);
+    }
+    let Some(image) = held.filter(|image| (image.w, image.h) == (ctx.size, ctx.height)) else { return Ok(None) };
+    if let Some(profiler) = &ctx.ec.profiler {
+        profiler.resident_node(id, &n.kind);
+    }
+    Ok(Some(NodeValue::DeviceColor(Arc::new(DeviceColorValue { image, host: OnceLock::new() }))))
 }
 
 /// A packed image already at the required size and quantization can pass through an identity unchanged.

@@ -22,6 +22,7 @@ const GREY_ALPHA: u32 = 2;
 const DIRECTIONAL_WARP: u32 = 3;
 const WRAPPED_AFFINE: u32 = 4;
 const CHANNEL_SHUFFLE: u32 = 5;
+const DOUBLING: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -70,6 +71,7 @@ impl ColorRasterizer {
 
     pub(crate) fn render(&self, pass: ResidentColorPass<'_>, pool: &GreyRasterizer, cancel: &Cancel) -> Result<Option<ResidentColorOutput>, String> {
         let mut params = Params::default();
+        let mut size = None;
         let (front, back, mask, op, alpha) = match pass {
             ResidentColorPass::Blend { foreground, background, mask, mode, opacity, alpha_mode, alpha } => {
                 params.extent[3] = mode;
@@ -108,8 +110,18 @@ impl ColorRasterizer {
                 params.extent[3] = invert.into_iter().enumerate().map(|(channel, on)| u32::from(on) << channel).sum();
                 (first, second, None, CHANNEL_SHUFFLE, alpha)
             }
+            ResidentColorPass::Doubling { source, axes, tile, alpha } => {
+                let [sw, sh] = input_size(source);
+                if matches!(source, ColorInput::Grey(_)) || !(1..=4096).contains(&sw) || !(1..=4096).contains(&sh) {
+                    return Ok(None);
+                }
+                size = Some([sw << u32::from(axes[0]), sh << u32::from(axes[1])]);
+                params.control = [sw as u32, sh as u32, u32::from(tile[0]), u32::from(tile[1])];
+                params.extent[3] = u32::from(axes[0]) | (u32::from(axes[1]) << 1);
+                (source, None, None, DOUBLING, alpha)
+            }
         };
-        let [w, h] = input_size(front);
+        let [w, h] = size.unwrap_or_else(|| input_size(front));
         if cancel.is_cancelled() || !(2..=8192).contains(&w) || !w.is_multiple_of(2) || !(1..=8192).contains(&h) {
             return Ok(None);
         }
@@ -126,7 +138,8 @@ impl ColorRasterizer {
         params.formats = [format_f, format_b, format_m, u32::from(mask.is_some())];
         params.alphas[..3].copy_from_slice(&[alpha_f, alpha_b, alpha_m]);
         self.device.poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
-        let Some(front) = self.bind(pool, front, w * h)? else { return Ok(None) };
+        let [front_w, front_h] = input_size(front);
+        let Some(front) = self.bind(pool, front, front_w * front_h)? else { return Ok(None) };
         let back = match back {
             Some(image) => {
                 let [width, height] = input_size(image);
@@ -395,6 +408,57 @@ output f 10
             let seen = nodes.0.lock().unwrap();
             assert_eq!(seen.get("channel_shuffle"), Some(&6), "varying alpha={varying_alpha}, {seen:?}");
             for output in ["a", "b", "c", "d", "e", "f"] {
+                let (cpu, gpu) = (&cpu[output], &gpu[output]);
+                assert_eq!((gpu.w, gpu.h, gpu.px.len()), (cpu.w, cpu.h, cpu.px.len()));
+                let mismatch = cpu.px.iter().zip(&gpu.px).position(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits));
+                assert_eq!(mismatch, None, "output {output}, varying alpha={varying_alpha}: first mismatched RGBA pixel");
+            }
+        }
+    }
+
+    #[test]
+    fn color_enlargements_by_doubling_match_the_cpu_bit_for_bit_on_the_gpu() {
+        let Ok(gpu) = crate::headless::Headless::new() else { return };
+        let nodes = Arc::new(Nodes::default());
+        let context = EvalContext { accelerator: Some(Arc::new(gpu.accelerator())), profiler: Some(nodes.clone()), ..Default::default() };
+        let graph = Graph::parse(
+            r#"format 3
+size 2048
+meta compiled "1"
+node 1 input idx=0 osize_log2_x=8 osize_log2_y=8 format="u16_compiled"
+node 2 transform_matrix in=@1 osize_mode=1 format="u16_compiled"
+node 3 input idx=1 osize_log2_x=7 osize_log2_y=9 format="u16_compiled"
+node 4 transform_matrix in=@3 tile_x=0 tile_y=0 osize_mode=1 format="u16_compiled"
+node 5 input idx=2 osize_log2_x=10 osize_log2_y=10 format="u16_compiled"
+node 6 blend fg=@5 bg=@5 mode="copy" alpha_mode=1 osize_log2_x=10 osize_log2_y=10 format="u16_compiled"
+node 7 transform_matrix in=@6 tile_y=0 osize_mode=1 format="u16_compiled"
+node 8 transform_matrix in=@1 m00=-1 osize_mode=1 format="u16_compiled"
+output a 2
+output b 4
+output c 7
+output d 8
+"#,
+        )
+        .unwrap();
+        for varying_alpha in [false, true] {
+            let color = |w, h| {
+                Tex::from_fn(w, h, |u, v| {
+                    [
+                        u * v,
+                        (u * 1.7 + v).fract(),
+                        (u * 19.0 + v * 12.0).cos() * 0.5 + 0.5,
+                        if varying_alpha { (u * 3.0 + 2.0 * v).fract() } else { 1.0 },
+                    ]
+                })
+            };
+            let inputs = [Some(color(256, 256)), Some(color(128, 512)), Some(color(1024, 1024))];
+            nodes.0.lock().unwrap().clear();
+            let cpu = graph.evaluate_with_inputs(None, &inputs).unwrap();
+            let gpu = graph.evaluate_in(&context, None, &inputs).unwrap();
+            let seen = nodes.0.lock().unwrap();
+            assert_eq!(seen.get("transform_matrix"), Some(&3), "varying alpha={varying_alpha}, {seen:?}");
+            assert_eq!(seen.get("blend"), Some(&1), "varying alpha={varying_alpha}, {seen:?}");
+            for output in ["a", "b", "c", "d"] {
                 let (cpu, gpu) = (&cpu[output], &gpu[output]);
                 assert_eq!((gpu.w, gpu.h, gpu.px.len()), (cpu.w, cpu.h, cpu.px.len()));
                 let mismatch = cpu.px.iter().zip(&gpu.px).position(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits));

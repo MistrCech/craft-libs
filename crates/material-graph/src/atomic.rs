@@ -277,8 +277,14 @@ pub(crate) fn resident_filter<'a>(
         return None;
     }
     let radii = |intensity: f32| [intensity * aspect[0] * w as f32 / INTENSITY_SPAN, intensity * aspect[1] * h as f32 / INTENSITY_SPAN];
+    let format = if div == STEPS_8 as f32 { COMPILED_8_BIT } else { COMPILED_16_BIT };
     let operation = match n.kind.as_str() {
-        "transform_matrix" => resident_affine(n, [w, h], size, tile, alpha)?,
+        // the doubled image is read at its pixel centers, so the alpha stays the source's on every axis (one that holds at
+        // the edge goes through RGBA on the CPU, with the same values)
+        "transform_matrix" => match resident_doublings(n, [w, h], size, format) {
+            Some(steps) => FilterOperation::Doubling { steps },
+            None => resident_affine(n, [w, h], size, tile, alpha)?,
+        },
         "laplacian_sharpen" => {
             let weights = aspect.map(|axis| value("intensity", SHARPEN_DEFAULT_INTENSITY) * axis);
             if !weights.into_iter().all(f32::is_finite) {
@@ -543,6 +549,28 @@ pub(crate) fn resident_wrapped_color_affine(n: &Node) -> Option<([f32; 4], [f32;
         && matrix.into_iter().chain(offset).all(|coordinate| (-16.0..=16.0).contains(&coordinate))
         && transform_mip(mip, matrix) == 0)
         .then_some((matrix, offset))
+}
+
+/// How many times a `transform_matrix` doubles each axis when all it does is enlarge `source` to `size` by a power of two:
+/// an identity bilinear read at the automatic level, no offset or background, every doubling held in compiled 8- or 16-bit
+/// steps (`format`). The doubled image is then read at its own pixel centers, which gives it back unchanged.
+pub(crate) fn resident_doublings(n: &Node, source: [usize; 2], size: [usize; 2], format: u32) -> Option<[u32; 2]> {
+    let value = |name, default| n.nums.get(name).copied().unwrap_or(default);
+    let (matrix, offset) = transform_matrix_coordinates(n);
+    if matrix != [1.0, 0.0, 0.0, 1.0]
+        || offset != [0.0; 2]
+        || value("filter", 1.0) <= 0.5
+        || value("mip", MIP_AUTOMATIC as f32).round() as u32 != MIP_AUTOMATIC
+        || transform_matrix_bg(n) != [0.0; 4]
+        || !matches!(format, COMPILED_8_BIT | COMPILED_16_BIT)
+        || value("ofmt", 0.0).round() as u32 != format
+    {
+        return None;
+    }
+    let doublings =
+        |from: usize, to: usize| (from >= 1 && to.is_multiple_of(from) && (to / from).is_power_of_two()).then(|| (to / from).trailing_zeros());
+    let steps = [doublings(source[0], size[0])?, doublings(source[1], size[1])?];
+    (steps != [0, 0]).then_some(steps)
 }
 
 /// On each non-repeating axis the extreme output centers must have full coverage.

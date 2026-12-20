@@ -175,6 +175,48 @@ fn shuffled(i: u32) -> vec4f {
     return result;
 }
 
+// 3/4 of the nearer pixel and 1/4 of the farther, each product rounded on its own as the CPU's are.
+fn near_far(near: vec4f, far: vec4f) -> vec4f {
+    let xy = individual_product(near.xy, vec2f(0.75)) + individual_product(far.xy, vec2f(0.25));
+    let zw = individual_product(near.zw, vec2f(0.75)) + individual_product(far.zw, vec2f(0.25));
+    return vec4f(xy, zw);
+}
+
+// The neighbour a doubled pixel takes its far quarter from: before it for the first of the pair, after it for the second.
+fn doubling_neighbour(x: u32, first: bool, n: u32, wraps: bool) -> u32 {
+    if first {
+        return select(select(x - 1u, 0u, x == 0u), (x + n - 1u) % n, wraps);
+    }
+    return select(min(x + 1u, n - 1u), (x + 1u) % n, wraps);
+}
+
+// A source row with its columns doubled when the mode's bit 0 asks (the CPU doubles columns first, unrounded).
+fn doubled_columns(y: u32, x: u32, far: u32) -> vec4f {
+    let row = y * params.control.x;
+    let near = pixel(0u, row + x);
+    if (params.extent.w & 1u) == 0u {
+        return near;
+    }
+    return near_far(near, pixel(0u, row + far));
+}
+
+fn doubled_at(p: vec2u) -> vec4f {
+    let size = params.control.xy;
+    let wraps = params.control.zw != vec2u(0u);
+    var x = p.x;
+    var far = p.x;
+    if (params.extent.w & 1u) != 0u {
+        x = p.x / 2u;
+        far = doubling_neighbour(x, (p.x & 1u) == 0u, size.x, wraps.x);
+    }
+    if (params.extent.w & 2u) == 0u {
+        return doubled_columns(p.y, x, far);
+    }
+    let y = p.y / 2u;
+    let below = doubling_neighbour(y, (p.y & 1u) == 0u, size.y, wraps.y);
+    return near_far(doubled_columns(y, x, far), doubled_columns(below, x, far));
+}
+
 fn write_spatial(i: u32, p: vec4f) {
     // The compiled transform and warp round reads to 16 bits before formatting.
     output[i * 2u] = packed(vec2u(rounded_read(p.x), rounded_read(p.y)));
@@ -210,6 +252,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         case 5u: {
             write_color(i, shuffled(i));
             write_color(i + 1u, shuffled(i + 1u));
+        }
+        case 6u: {
+            let p = vec2u(id.x * 2u, id.y);
+            write_spatial(i, doubled_at(p));
+            write_spatial(i + 1u, doubled_at(p + vec2u(1u, 0u)));
         }
         default: {
             let a = pixel(0u, i);

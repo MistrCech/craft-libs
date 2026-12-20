@@ -16,6 +16,7 @@ const SHORT_LINE: u32 = 3;
 const SHARPEN: u32 = 4;
 const SHEARED_LINE: u32 = 5;
 const AFFINE: u32 = 6;
+const DOUBLING: u32 = 7;
 const SHADER: &str = concat!(
     include_str!("shaders/graph_filter.wgsl"),
     "\n",
@@ -131,12 +132,26 @@ impl FilterRasterizer {
                 params.direction = matrix;
                 None
             }
+            FilterOperation::Doubling { steps: [across, down] } => {
+                params.control[0] = DOUBLING;
+                for step in 0..across.max(down) {
+                    let axes = [step < across, step < down];
+                    params.control[1] = u32::from(axes[0]) | (u32::from(axes[1]) << 1);
+                    params.output = [params.source[0] << u32::from(axes[0]), params.source[1] << u32::from(axes[1]), filter.div as u32, 0];
+                    passes.push(params);
+                    params.source = params.output;
+                }
+                if passes.last().is_none_or(|last| [last.output[0], last.output[1]] != [w as u32, h as u32]) {
+                    return Ok(None);
+                }
+                None
+            }
         };
         if let Some(map) = map {
             let (mw, mh, div, _) = map.info();
             params.map = [mw as u32, mh as u32, div as u32, 0];
         }
-        if !matches!(filter.operation, FilterOperation::Box { .. }) {
+        if !matches!(filter.operation, FilterOperation::Box { .. } | FilterOperation::Doubling { .. }) {
             passes.push(params);
         }
 
@@ -154,8 +169,8 @@ impl FilterRasterizer {
             return Ok(Some(ResidentGrey16 { w, h, div: filter.div, alpha, pixels: Arc::new(input) }));
         }
         let mut outputs = Vec::with_capacity(passes.len());
-        for _ in &passes {
-            let Some(output) = pool.allocate_resident(w, h)? else { return Ok(None) };
+        for pass in &passes {
+            let Some(output) = pool.allocate_resident(pass.output[0] as usize, pass.output[1] as usize)? else { return Ok(None) };
             outputs.push(output);
         }
         if cancel.is_cancelled() {
@@ -192,7 +207,7 @@ impl FilterRasterizer {
                     encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("graph grayscale filter"), timestamp_writes: None });
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(groups_x, groups_y, 1);
+                pass.dispatch_workgroups((params.output[0] / 2).div_ceil(WORKGROUP), params.output[1].div_ceil(WORKGROUP), 1);
                 front = &output.buffer;
             }
             self.queue.submit([encoder.finish()]);
@@ -380,6 +395,50 @@ mod tests {
             assert_eq!(nodes.readbacks.load(Relaxed), 1, "{transform}");
             assert_eq!((gpu.w, gpu.h), (1 << log2, 1 << log2));
             assert!(cpu.px.iter().zip(&gpu.px).all(|(a, b)| a[3] == 0.0 && b[3] == 0.0 && (a[0] - b[0]).abs() <= 1.01 / 65535.0), "{transform}");
+        }
+    }
+
+    #[test]
+    fn grey_enlargements_by_doubling_match_the_cpu_bit_for_bit() {
+        let Ok(gpu) = crate::headless::Headless::new() else { return };
+        let nodes = Arc::new(Nodes::default());
+        let context = EvalContext { accelerator: Some(Arc::new(gpu.accelerator())), profiler: Some(nodes.clone()), ..Default::default() };
+        let graph = Graph::parse(
+            r#"format 3
+size 2048
+meta compiled "1"
+node 1 input idx=0 gray=1 osize_log2_x=8 osize_log2_y=8 format="u16_compiled"
+node 2 transform_matrix in=@1 osize_mode=1 format="u16_compiled"
+node 3 input idx=1 gray=1 osize_log2_x=9 osize_log2_y=7 format="u8_compiled"
+node 4 transform_matrix in=@3 osize_mode=1 format="u8_compiled"
+node 5 transform_matrix in=@3 osize_mode=1 format="u16_compiled"
+node 6 levels_mid in=@1 out_low=1 out_high=0 format="u16_compiled"
+node 7 transform_matrix in=@6 osize_mode=1 format="u16_compiled"
+node 8 transform_matrix in=@1 tile_x=0 tile_y=0 osize_mode=1 format="u16_compiled"
+node 9 transform_matrix in=@3 tile_y=0 osize_mode=1 format="u8_compiled"
+node 10 transform_matrix in=@6 tile_x=0 tile_y=0 osize_mode=1 format="u16_compiled"
+output a 2
+output b 4
+output c 5
+output d 7
+output e 8
+output f 9
+output g 10
+"#,
+        )
+        .unwrap();
+        let inputs = [
+            Some(Tex::gray_fn(256, 256, |u, v| 0.5 + 0.5 * (u * 39.0).sin() * (v * 53.0).cos())),
+            Some(Tex::gray_fn(512, 128, |u, v| (u * 7.0 + v * 3.0).fract())),
+        ];
+        let cpu = graph.evaluate_with_inputs(None, &inputs).unwrap();
+        let gpu = graph.evaluate_in(&context, None, &inputs).unwrap();
+        assert_eq!(nodes.resident.load(Relaxed), 7);
+        for output in ["a", "b", "c", "d", "e", "f", "g"] {
+            let (cpu, gpu) = (&cpu[output], &gpu[output]);
+            assert_eq!((gpu.w, gpu.h, gpu.px.len()), (cpu.w, cpu.h, cpu.px.len()));
+            let mismatch = cpu.px.iter().zip(&gpu.px).position(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits));
+            assert_eq!(mismatch, None, "output {output}: first mismatched pixel");
         }
     }
 }

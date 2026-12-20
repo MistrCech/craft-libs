@@ -294,6 +294,54 @@ fn sharpen(p: vec2<i32>) -> f32 {
     return clamp((c + params.values.x * ((2.0 * c - l) - r)) + params.values.y * ((2.0 * c - t) - b), 0.0, 1.0);
 }
 
+// A product rounded on its own, so it is not fused into the sum that follows (as the CPU computes it).
+fn separate_product(a: f32, b: f32) -> f32 {
+    let product = bitcast<u32>(a * b);
+    return bitcast<f32>(select(product, 0u, product == 0x80000000u));
+}
+
+fn near_far(near: f32, far: f32) -> f32 {
+    return separate_product(near, 0.75) + separate_product(far, 0.25);
+}
+
+// The neighbour a doubled pixel takes its far quarter from: before it for the first of the pair, after it for the second.
+fn doubling_neighbour(x: u32, first: bool, n: u32, wraps: bool) -> u32 {
+    if first {
+        return select(select(x - 1u, 0u, x == 0u), (x + n - 1u) % n, wraps);
+    }
+    return select(min(x + 1u, n - 1u), (x + 1u) % n, wraps);
+}
+
+fn doubling_front(x: u32, y: u32) -> f32 {
+    let i = y * params.source.x + x;
+    return decode_grey(unpack_grey(front[i / 2u], i), params.source.z);
+}
+
+// A source row with its columns doubled when bit 0 of control.y asks (the CPU doubles columns first, unrounded).
+fn doubled_columns(y: u32, x: u32, far: u32) -> f32 {
+    let near = doubling_front(x, y);
+    if (params.control.y & 1u) == 0u {
+        return near;
+    }
+    return near_far(near, doubling_front(far, y));
+}
+
+fn doubled(p: vec2<u32>) -> f32 {
+    let wraps = params.control.zw != vec2<u32>(0u);
+    var x = p.x;
+    var far = p.x;
+    if (params.control.y & 1u) != 0u {
+        x = p.x / 2u;
+        far = doubling_neighbour(x, (p.x & 1u) == 0u, params.source.x, wraps.x);
+    }
+    if (params.control.y & 2u) == 0u {
+        return doubled_columns(p.y, x, far);
+    }
+    let y = p.y / 2u;
+    let below = doubling_neighbour(y, (p.y & 1u) == 0u, params.source.y, wraps.y);
+    return near_far(doubled_columns(y, x, far), doubled_columns(below, x, far));
+}
+
 fn value_at(p: vec2<i32>) -> f32 {
     let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(params.output.xy);
     switch params.control.x {
@@ -306,6 +354,7 @@ fn value_at(p: vec2<i32>) -> f32 {
         case 3u: { return short_line(p); }
         case 5u: { return sheared_line(p); }
         case 6u: { return affine_front(affine_uv(uv)); }
+        case 7u: { return doubled(vec2<u32>(p)); }
         default: { return sharpen(p); }
     }
 }
@@ -325,7 +374,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var words: vec2<u32>;
     if params.output.z == 255u {
         words = vec2<u32>(compiled_8bit_sample(values.x), compiled_8bit_sample(values.y));
-    } else if params.control.x < 2u || params.control.x == 6u {
+    } else if params.control.x < 2u || params.control.x == 6u || params.control.x == 7u {
         // Warps and translations round reads to 16 bits before applying the node's compiled format.
         words = vec2<u32>(rounded_read(values.x), rounded_read(values.y));
     } else {

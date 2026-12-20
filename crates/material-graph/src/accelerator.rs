@@ -173,6 +173,14 @@ pub enum ResidentColorPass<'a> {
         matrix: [f32; 4],
         offset: [f32; 2],
     },
+    /// One doubling of a compiled transform's enlargement: twice the columns and/or rows of `source`, each new pixel
+    /// 3/4 of its nearer and 1/4 of its farther neighbour, wrapped or held at the edge, the result read rounded to 16 bits.
+    Doubling {
+        source: ColorInput<'a>,
+        axes: [bool; 2],
+        tile: [bool; 2],
+        alpha: Option<f32>,
+    },
     /// Each output channel from a channel of `first` (sources 0-3) or `second` (4-7, `first` when absent), 0 (8) or 1 (9),
     /// inverted where asked.
     ChannelShuffle {
@@ -198,13 +206,44 @@ pub struct ResidentFilter<'a> {
 }
 
 pub enum FilterOperation<'a> {
-    DirectionalWarp { map: GreyInput<'a>, intensity: f32, offset: f32, direction: [f32; 2], aspect: [f32; 2] },
-    GradientWarp { map: GreyInput<'a>, displacement: [f32; 2] },
-    Box { radius: [f32; 2] },
-    ShortLine { major: usize, slope: f32, radius: f32 },
-    ShearedLine { major: usize, slope: f32, radius: f32 },
-    Sharpen { weights: [f32; 2] },
-    Affine { matrix: [f32; 4], offset: [f32; 2], bilinear: bool, mip_side: Option<usize>, edge_fade: [usize; 2] },
+    DirectionalWarp {
+        map: GreyInput<'a>,
+        intensity: f32,
+        offset: f32,
+        direction: [f32; 2],
+        aspect: [f32; 2],
+    },
+    GradientWarp {
+        map: GreyInput<'a>,
+        displacement: [f32; 2],
+    },
+    Box {
+        radius: [f32; 2],
+    },
+    ShortLine {
+        major: usize,
+        slope: f32,
+        radius: f32,
+    },
+    ShearedLine {
+        major: usize,
+        slope: f32,
+        radius: f32,
+    },
+    Sharpen {
+        weights: [f32; 2],
+    },
+    Affine {
+        matrix: [f32; 4],
+        offset: [f32; 2],
+        bilinear: bool,
+        mip_side: Option<usize>,
+        edge_fade: [usize; 2],
+    },
+    /// An enlargement by doubling: one pass per doubling, `steps` of them across and down, each held in the node's steps.
+    Doubling {
+        steps: [u32; 2],
+    },
 }
 
 pub trait Accelerator: Send + Sync {
