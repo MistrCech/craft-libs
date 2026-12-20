@@ -4939,7 +4939,7 @@ fn compute_resident_image(
 fn compute_resident_color(id: u32, n: &Node, ins: &BTreeMap<String, NodeValue>, ctx: &Ctx<'_>, format: u32) -> Result<Option<NodeValue>, Error> {
     let Some(accelerator) = &ctx.ec.accelerator else { return Ok(None) };
     if format != crate::measured::COMPILED_16_BIT
-        || !matches!(n.kind.as_str(), "blend" | "grayscale_conversion" | "dir_warp" | "transform_matrix")
+        || !matches!(n.kind.as_str(), "blend" | "grayscale_conversion" | "dir_warp" | "transform_matrix" | "channel_shuffle")
         || rolls(n)
     {
         return Ok(None);
@@ -4984,6 +4984,28 @@ fn compute_resident_color(id: u32, n: &Node, ins: &BTreeMap<String, NodeValue>, 
             return Ok(None);
         }
         ResidentColorPass::WrappedAffine { source, matrix, offset }
+    } else if n.kind == "channel_shuffle" {
+        let Some(first) = input("in") else { return Ok(None) };
+        let second = if n.ins.contains_key("in2") {
+            let Some(second) = input("in2") else { return Ok(None) };
+            Some(second)
+        } else {
+            None
+        };
+        // the same picks as compute_channel_shuffle
+        let pick = |key, default: f32| number(key, default).round().clamp(0.0, 9.0) as u32;
+        let sources = [pick("src_r", 0.0), pick("src_g", 1.0), pick("src_b", 2.0), pick("src_a", 3.0)];
+        let invert = ["inv_r", "inv_g", "inv_b", "inv_a"].map(|key| number(key, 0.0) > 0.5);
+        let alpha = match sources[3] {
+            3 => binary_alpha(first),
+            7 => binary_alpha(second.unwrap_or(first)),
+            8 => Some(0.0),
+            9 => Some(1.0),
+            _ => None,
+        }
+        .map(|alpha| if invert[3] { 1.0 - alpha } else { alpha })
+        .filter(|alpha| crate::tex::grey_alpha_ok(*alpha));
+        ResidentColorPass::ChannelShuffle { first, second, sources, invert, alpha }
     } else {
         let (Some(foreground), Some(background)) = (input("fg"), input("bg")) else { return Ok(None) };
         let mask = if n.ins.contains_key("mask") {

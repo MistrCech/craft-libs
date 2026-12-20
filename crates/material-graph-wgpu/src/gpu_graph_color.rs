@@ -21,6 +21,7 @@ const GREY_PACKED: u32 = 1;
 const GREY_ALPHA: u32 = 2;
 const DIRECTIONAL_WARP: u32 = 3;
 const WRAPPED_AFFINE: u32 = 4;
+const CHANNEL_SHUFFLE: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -99,6 +100,14 @@ impl ColorRasterizer {
                 params.weights[..2].copy_from_slice(&offset);
                 (ColorInput::Device(source), None, None, WRAPPED_AFFINE, source.alpha)
             }
+            ResidentColorPass::ChannelShuffle { first, second, sources, invert, alpha } => {
+                if sources.into_iter().any(|source| source > 9) {
+                    return Ok(None);
+                }
+                params.control = sources;
+                params.extent[3] = invert.into_iter().enumerate().map(|(channel, on)| u32::from(on) << channel).sum();
+                (first, second, None, CHANNEL_SHUFFLE, alpha)
+            }
         };
         let [w, h] = input_size(front);
         if cancel.is_cancelled() || !(2..=8192).contains(&w) || !w.is_multiple_of(2) || !(1..=8192).contains(&h) {
@@ -106,7 +115,9 @@ impl ColorRasterizer {
         }
         let group = [(w as u32 / 2).div_ceil(8), (h as u32).div_ceil(8)];
         let limit = self.device.limits().max_compute_workgroups_per_dimension;
-        if group.into_iter().any(|g| g > limit) || op == BLEND && back.into_iter().chain(mask).any(|input| input_size(input) != [w, h]) {
+        if group.into_iter().any(|g| g > limit)
+            || matches!(op, BLEND | CHANNEL_SHUFFLE) && back.into_iter().chain(mask).any(|input| input_size(input) != [w, h])
+        {
             return Ok(None);
         }
         let [first, second, third] = [front, back.unwrap_or(front), mask.unwrap_or(front)].map(input_format);
@@ -335,5 +346,60 @@ output out 4
         assert_eq!((gpu.w, gpu.h, gpu.px.len()), (cpu.w, cpu.h, cpu.px.len()));
         let mismatch = cpu.px.iter().zip(&gpu.px).position(|(a, b)| a != b);
         assert_eq!(mismatch, None, "first mismatched RGBA pixel");
+    }
+
+    #[test]
+    fn channel_shuffles_match_the_cpu_bit_for_bit_on_the_gpu() {
+        let Ok(gpu) = crate::headless::Headless::new() else { return };
+        let nodes = Arc::new(Nodes::default());
+        let context = EvalContext { accelerator: Some(Arc::new(gpu.accelerator())), profiler: Some(nodes.clone()), ..Default::default() };
+        let graph = Graph::parse(
+            r#"format 3
+size 1024
+meta compiled "1"
+node 1 input idx=0 format="u16_compiled"
+node 2 input idx=1 gray=1 format="u16_compiled"
+node 3 input idx=2 gray=1 format="u8_compiled"
+node 4 blend fg=@1 bg=@1 mode="copy" alpha_mode=1 format="u16_compiled"
+node 5 channel_shuffle in=@4 in2=@2 src_r=0 src_g=1 src_b=2 src_a=4 format="u16_compiled"
+node 6 channel_shuffle in=@2 in2=@3 src_r=0 src_g=0 src_b=0 src_a=4 format="u16_compiled"
+node 7 channel_shuffle in=@6 in2=@5 src_r=0 src_g=3 src_b=4 src_a=7 format="u16_compiled"
+node 8 channel_shuffle in=@7 src_r=3 src_g=8 src_b=9 src_a=1 inv_r=1 inv_b=1 inv_a=1 format="u16_compiled"
+node 9 channel_shuffle in=@1 in2=@8 src_r=6 src_g=2 src_b=5 src_a=3 inv_g=1 format="u16_compiled"
+node 10 channel_shuffle in=@3 src_r=3 src_g=0 src_b=9 src_a=3 inv_a=1 format="u16_compiled"
+output a 5
+output b 6
+output c 7
+output d 8
+output e 9
+output f 10
+"#,
+        )
+        .unwrap();
+        for varying_alpha in [false, true] {
+            let inputs = [
+                Some(Tex::from_fn(1024, 1024, |u, v| {
+                    [
+                        u * v,
+                        (u * 1.7 + v).fract(),
+                        (u * 19.0 + v * 12.0).cos() * 0.5 + 0.5,
+                        if varying_alpha { (u * 3.0 + 2.0 * v).fract() } else { 1.0 },
+                    ]
+                })),
+                Some(Tex::gray_fn(1024, 1024, |u, v| 0.5 + 0.5 * (u * 32.0).sin() * (v * 33.0).cos())),
+                Some(Tex::gray_fn(1024, 1024, |u, v| (u * 5.0 + v * 3.0).fract())),
+            ];
+            nodes.0.lock().unwrap().clear();
+            let cpu = graph.evaluate_with_inputs(None, &inputs).unwrap();
+            let gpu = graph.evaluate_in(&context, None, &inputs).unwrap();
+            let seen = nodes.0.lock().unwrap();
+            assert_eq!(seen.get("channel_shuffle"), Some(&6), "varying alpha={varying_alpha}, {seen:?}");
+            for output in ["a", "b", "c", "d", "e", "f"] {
+                let (cpu, gpu) = (&cpu[output], &gpu[output]);
+                assert_eq!((gpu.w, gpu.h, gpu.px.len()), (cpu.w, cpu.h, cpu.px.len()));
+                let mismatch = cpu.px.iter().zip(&gpu.px).position(|(a, b)| a.map(f32::to_bits) != b.map(f32::to_bits));
+                assert_eq!(mismatch, None, "output {output}, varying alpha={varying_alpha}: first mismatched RGBA pixel");
+            }
+        }
     }
 }

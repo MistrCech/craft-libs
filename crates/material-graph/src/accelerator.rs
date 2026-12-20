@@ -173,6 +173,15 @@ pub enum ResidentColorPass<'a> {
         matrix: [f32; 4],
         offset: [f32; 2],
     },
+    /// Each output channel from a channel of `first` (sources 0-3) or `second` (4-7, `first` when absent), 0 (8) or 1 (9),
+    /// inverted where asked.
+    ChannelShuffle {
+        first: ColorInput<'a>,
+        second: Option<ColorInput<'a>>,
+        sources: [u32; 4],
+        invert: [bool; 4],
+        alpha: Option<f32>,
+    },
 }
 
 pub enum ResidentColorOutput {

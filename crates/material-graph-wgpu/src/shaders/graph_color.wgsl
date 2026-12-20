@@ -152,6 +152,29 @@ fn affine_at(p: vec2u) -> vec4f {
     return stepped_color(uv, size, vec2<bool>(true));
 }
 
+// Each channel from `front` (0-3) or `back` (4-7), 0 (8) or 1 (9); the mode bits invert channels.
+fn shuffled(i: u32) -> vec4f {
+    let a = pixel(0u, i);
+    let b = pixel(1u, i);
+    var result = vec4f(0.0);
+    for (var c = 0u; c < 4u; c++) {
+        let source = params.control[c];
+        var value = 0.0;
+        if source < 4u {
+            value = a[source];
+        } else if source < 8u {
+            value = b[source - 4u];
+        } else if source == 9u {
+            value = 1.0;
+        }
+        if (params.extent.w & (1u << c)) != 0u {
+            value = 1.0 - value;
+        }
+        result[c] = value;
+    }
+    return result;
+}
+
 fn write_spatial(i: u32, p: vec4f) {
     // The compiled transform and warp round reads to 16 bits before formatting.
     output[i * 2u] = packed(vec2u(rounded_read(p.x), rounded_read(p.y)));
@@ -183,6 +206,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             let p = vec2u(id.x * 2u, id.y);
             write_spatial(i, affine_at(p));
             write_spatial(i + 1u, affine_at(p + vec2u(1u, 0u)));
+        }
+        case 5u: {
+            write_color(i, shuffled(i));
+            write_color(i + 1u, shuffled(i + 1u));
         }
         default: {
             let a = pixel(0u, i);
