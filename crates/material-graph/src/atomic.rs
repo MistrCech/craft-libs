@@ -825,7 +825,16 @@ fn sample_bilinear<P: Pixel>(t: &Image<P>, u: f32, v: f32, tx: bool, ty: bool, b
 /// A bilinear read with the weights in steps of 1/256, as texture hardware has them. Wrapped. Measurement "Transforms" and "What
 /// nodes hold and how they read"; the rule table `bilinear_read.tsv`.
 pub(crate) fn sample_stepped<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> P {
-    stepped_with(t, u, v, |i, j| t.at(i, j))
+    let (i, j, fx, fy) = stepped_weights(t, u, v);
+    // all four pixels inside, as nearly every read is: two runs of two, no wrap to work out for each
+    if i >= 0 && j >= 0 && (i as usize) + 1 < t.w && (j as usize) + 1 < t.h {
+        let k = j as usize * t.w + i as usize;
+        if let (Some(&[a, b]), Some(&[c, d])) = (t.px.get(k..k + 2), t.px.get(k + t.w..k + t.w + 2)) {
+            return stepped_lerp(a, b, c, d, fx, fy);
+        }
+    }
+    let (i1, j1) = (i.wrapping_add(1), j.wrapping_add(1));
+    stepped_lerp(t.at(i, j), t.at(i1, j), t.at(i, j1), t.at(i1, j1), fx, fy)
 }
 
 /// [`sample_stepped`] with transparent black past the image's edges instead of its wrap: how a fx-map reads an image pattern
@@ -833,10 +842,15 @@ pub(crate) fn sample_stepped<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> P {
 /// wrapped read gives, mean 51 and 35 off; with the edge fading to black 0.17 and 0.12, 100% within one step).
 pub(crate) fn sample_stepped_bordered(t: &Tex, u: f32, v: f32) -> [f32; 4] {
     let (w, h) = (t.w as i64, t.h as i64);
-    stepped_with(t, u, v, |i, j| if (0..w).contains(&i) && (0..h).contains(&j) { t.px_at((j * w + i) as usize) } else { [0.0; 4] })
+    let at = |i: i64, j: i64| if (0..w).contains(&i) && (0..h).contains(&j) { t.px_at((j * w + i) as usize) } else { [0.0; 4] };
+    let (i, j, fx, fy) = stepped_weights(t, u, v);
+    let (i1, j1) = (i.wrapping_add(1), j.wrapping_add(1));
+    stepped_lerp(at(i, j), at(i1, j), at(i, j1), at(i1, j1), fx, fy)
 }
 
-fn stepped_with<P: Pixel>(t: &Image<P>, u: f32, v: f32, at: impl Fn(i64, i64) -> P) -> P {
+/// The top-left pixel a stepped bilinear read at (`u`, `v`) starts from, and its weights across and down.
+#[inline(always)]
+fn stepped_weights<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> (i64, i64, f32, f32) {
     let (x, y) = (f64::from(u) * t.w as f64 - 0.5, f64::from(v) * t.h as f64 - 0.5);
     let (x0, y0) = (crate::tex::floor64(x), crate::tex::floor64(y));
     // round() without a libm call: from 0.5 on, adding a half is exact or can't cross an integer, so the floor of it is
@@ -846,11 +860,12 @@ fn stepped_with<P: Pixel>(t: &Image<P>, u: f32, v: f32, at: impl Fn(i64, i64) ->
         let r = if (0.5..WEIGHT_STEPS).contains(&s) { crate::tex::floor64(s + 0.5) } else { s.round() };
         (r / WEIGHT_STEPS) as f32
     };
-    let (fx, fy) = (step(x - x0), step(y - y0));
     // (an infinite coordinate saturates to the end of the range: the next pixel wraps round, as release builds always did)
-    let (i, j) = (x0 as i64, y0 as i64);
-    let (i1, j1) = (i.wrapping_add(1), j.wrapping_add(1));
-    let (a, b, c, d) = (at(i, j), at(i1, j), at(i, j1), at(i1, j1));
+    (x0 as i64, y0 as i64, step(x - x0), step(y - y0))
+}
+
+#[inline(always)]
+fn stepped_lerp<P: Pixel>(a: P, b: P, c: P, d: P, fx: f32, fy: f32) -> P {
     let (top, bottom) = (a.zip(b, |a, b| a + (b - a) * fx), c.zip(d, |c, d| c + (d - c) * fx));
     top.zip(bottom, |top, bottom| top + (bottom - top) * fy)
 }
