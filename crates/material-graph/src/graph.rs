@@ -2646,7 +2646,15 @@ fn start_node<'g>(g: &'g Graph, id: u32, out: Option<&str>, ctx: &Ctx<'g>, cache
     } else {
         std::borrow::Cow::Borrowed(n)
     };
-    let links = node.ins.iter().map(|(slot, rid)| (slot.clone(), *rid, node.in_out.get(slot).cloned())).collect();
+    let unread = foreground_unread(g, &node, ctx, cache);
+    let links = node
+        .ins
+        .iter()
+        .map(|(slot, rid)| match &unread {
+            Some(bg) if slot == "fg" => (slot.clone(), bg.0, bg.1.clone()),
+            _ => (slot.clone(), *rid, node.in_out.get(slot).cloned()),
+        })
+        .collect();
     Ok(Start::Todo(Box::new(Pending { id, key, out: out.map(str::to_string), phash, node, links, next: 0, ins: BTreeMap::new() })))
 }
 
@@ -2776,7 +2784,7 @@ fn finish_node(g: &Graph, p: Pending, ctx: &Ctx, ext: &[Option<Val>], cache: &mu
     {
         th.insert(id, thumb);
     }
-    release_node_inputs(g, n, cache);
+    release_node_inputs(g, n, ctx, cache);
     Ok(t)
 }
 
@@ -2790,14 +2798,29 @@ fn resize_node_inputs(ins: &mut BTreeMap<String, Val>, sz: (usize, usize), compi
     }
 }
 
-fn release_node_inputs(g: &Graph, n: &Node, cache: &mut Cache) {
-    // Free inputs nobody else is waiting for.
-    for (slot, rid) in &n.ins {
-        let k = cache_key(g, *rid, n.in_out.get(slot).map(|s| s.as_str()));
-        if let Some(c) = cache.left.get_mut(&k) {
-            *c = c.saturating_sub(1);
-            if *c == 0 && !cache.keep.contains(&k) {
-                cache.drop_entry(k);
+/// Frees the inputs of `n` nobody else waits for, now that `n` is done with them. An input that was never computed and
+/// that nothing waits for any more (a switch's foreground it didn't read: [`foreground_unread`]) won't be computed at all:
+/// what it would have read is let go of in turn, and it counts as done for the host's progress. (An output of a node with
+/// several is let go of as computing the node for that output would have: once per output, as [`Graph::work_nodes`] says.)
+fn release_node_inputs(g: &Graph, n: &Node, ctx: &Ctx<'_>, cache: &mut Cache) {
+    let links = |n: &Node| n.ins.iter().map(|(slot, rid)| (cache_key(g, *rid, n.in_out.get(slot).map(|s| s.as_str())), *rid)).collect::<Vec<_>>();
+    let mut todo = links(n);
+    while let Some((k, rid)) = todo.pop() {
+        let Some(c) = cache.left.get_mut(&k) else { continue };
+        let last = *c == 1;
+        *c = c.saturating_sub(1);
+        if *c == 0 && !cache.keep.contains(&k) {
+            // (a result is only ever taken out of the cache here, when nothing waits for it: one that isn't there as its
+            // last reader lets go of it was never computed)
+            let never_computed = last && !cache.map.contains_key(&k);
+            cache.drop_entry(k);
+            if never_computed && let Some(source) = g.nodes.get(&rid) {
+                todo.extend(links(source));
+                if ctx.depth == 0
+                    && let Some(done) = &ctx.ec.nodes_done
+                {
+                    done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -5172,6 +5195,35 @@ fn forward_identity(n: &Node, source: Option<&NodeValue>, size: (usize, usize), 
     .then(|| source.clone())
 }
 
+/// What a compiled switch that picks its background whatever its foreground holds reads in place of its foreground: its
+/// background's link again, so that the foreground isn't computed for it. It picks it when its opacity is 0 and it has no
+/// mask, its result is in whole 8- or 16-bit steps and its foreground in the same steps, so finite and never -0: the mix
+/// `bg + (fg - bg) * 0` is then the background, a zero's sign aside, and with the background read twice it is the same,
+/// a zero's sign included (`bg - bg` is +0 like `fg - bg` at a zero background; `inf - inf` and `inf - fg` multiplied by 0
+/// are both a NaN), on the host and on the device. `None` for anything else, and when every node is evaluated anyway
+/// (thumbnails).
+fn foreground_unread(g: &Graph, n: &Node, ctx: &Ctx<'_>, cache: &Cache) -> Option<(u32, Option<String>)> {
+    use crate::measured::{COMPILED_8_BIT, COMPILED_16_BIT};
+    #[cfg(test)]
+    if switch_tests::READ_FOREGROUND.with(std::cell::Cell::get) {
+        return None;
+    }
+    let format = node_format(g, n);
+    let source = |id: &u32| ctx.instance.and_then(|i| i.nodes.get(id)).or_else(|| g.nodes.get(id));
+    let picks_background = n.kind == "blend"
+        && cache.thumbs.is_none()
+        && g.meta.contains_key("compiled")
+        && n.nums.get("mode") == Some(&21.0)
+        && n.nums.get("opacity").copied().unwrap_or(1.0) == 0.0
+        && !n.ins.contains_key("mask")
+        && matches!(format, COMPILED_8_BIT | COMPILED_16_BIT)
+        && n.ins.get("fg").and_then(source).is_some_and(|fg| !fg.strs.contains_key("fn.ofmt") && node_format(g, fg) == format);
+    if !picks_background {
+        return None;
+    }
+    n.ins.get("bg").map(|bg| (*bg, n.in_out.get("bg").cloned()))
+}
+
 /// A compiled switch at either endpoint holds exactly the selected input's steps.
 fn forward_switch(g: &Graph, n: &Node, ins: &BTreeMap<String, NodeValue>, ctx: &Ctx<'_>, format: u32) -> Option<NodeValue> {
     use crate::measured::{COMPILED_8_BIT, COMPILED_16_BIT, STEPS_8, STEPS_16};
@@ -5870,5 +5922,200 @@ mod grey_tests {
             }
         });
         assert!(n >= 6, "{n} grey runs");
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        /// Every switch reads its foreground ([`foreground_unread`] gives nothing): what they gave before.
+        pub(super) static READ_FOREGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Notes the nodes an evaluation computes.
+    #[derive(Default)]
+    struct Computed(Mutex<Vec<u32>>);
+
+    impl crate::profile::Profiler for Computed {
+        fn enabled(&self) -> bool {
+            false
+        }
+
+        fn span(&self, _: &str) -> Box<dyn std::any::Any + Send> {
+            Box::new(())
+        }
+
+        fn node(&self, id: u32, _: &str, _: (usize, usize)) -> Option<Box<dyn std::any::Any + Send>> {
+            if let Ok(mut ids) = self.0.lock() {
+                ids.push(id);
+            }
+            None
+        }
+    }
+
+    /// Output `o` of `text` at 8 x 8 as bits, the nodes computed for it (in order), the nodes the host's progress counted
+    /// and those it counts up to; with `read`, every switch reads its foreground.
+    fn run(text: &str, read: bool) -> (Vec<[u32; 4]>, Vec<u32>, usize, usize) {
+        let g = Graph::parse(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let computed = Arc::new(Computed::default());
+        let done = Arc::new(AtomicUsize::new(0));
+        let ec = EvalContext { profiler: Some(computed.clone()), nodes_done: Some(done.clone()), ..EvalContext::default() };
+        READ_FOREGROUND.with(|r| r.set(read));
+        let out = g.evaluate_in(&ec, Some(8), &[]);
+        READ_FOREGROUND.with(|r| r.set(false));
+        let mut out = out.unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let t = out.remove("o").unwrap_or_else(|| panic!("no output\n{text}"));
+        let ids = computed.0.lock().map(|ids| ids.clone()).unwrap_or_default();
+        (t.px.iter().map(|p| p.map(f32::to_bits)).collect(), ids, done.load(Ordering::Relaxed), g.work_nodes())
+    }
+
+    const FUNCTIONS: &str = "subgraph zero\nmeta kind \"function\"\nnode 2 f_float v=0\nnode 1 f_out in=@2\nend\n\
+        subgraph minus_zero\nmeta kind \"function\"\nnode 2 f_float v=0\nnode 3 f_neg a=@2\nnode 1 f_out in=@3\nend\n\
+        subgraph four\nmeta kind \"function\"\nnode 2 f_float v=4\nnode 1 f_out in=@2\nend\n\
+        subgraph ramp\nmeta kind \"function\"\nnode 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=3\nnode 5 f_mul a=@3 b=@4\n\
+        node 6 f_float v=1.5\nnode 7 f_sub a=@5 b=@6\nnode 1 f_out in=@7\nend\n";
+
+    /// Values that aren't finite: levels whose output range overflows (infinite where node 6 isn't 0, a NaN where it is).
+    const HUGE: &str = "levels_mid in=@6 ofmt=4 out_low=-3e38 out_high=3e38";
+
+    /// A graph (compiled unless `plain`): background `bg` (node 1, read through its output `bg_out`), foreground `fg`
+    /// (node 3, read through `fg_out`; reading node 2 or 6), a `kind` node (node 4: a blend) with `blend`, and a mask
+    /// (node 5) for it to read.
+    fn graph_of(plain: bool, (bg, bg_out): (&str, &str), (fg, fg_out): (&str, &str), kind: &str, blend: &str) -> String {
+        format!(
+            "size 8\n{}{FUNCTIONS}node 1 {bg}\nnode 2 color r=1 g=0.5 b=0 ofmt=6\nnode 3 {fg}\nnode 4 {kind} bg=@1{bg_out} fg=@3{fg_out} {blend}\n\
+             node 5 color r=0.5 g=0.5 b=0.5 ofmt=6\nnode 6 color r=1 g=0.5 b=0 ofmt=6\noutput o 4\n",
+            if plain { "" } else { "meta compiled \"1\"\n" }
+        )
+    }
+
+    /// A compiled graph whose blend is a switch with `switch` ([`graph_of`]).
+    fn graph(bg: &str, fg: &str, switch: &str) -> String {
+        graph_of(false, (bg, ""), (fg, ""), "blend", &format!("mode=21 {switch}"))
+    }
+
+    #[test]
+    fn a_switch_picking_its_background_computes_nothing_for_its_foreground() {
+        let text = graph("color r=0.25 g=0.5 b=0.75 ofmt=6", "levels_mid in=@2 ofmt=6", "alpha_mode=1 fn.opacity=\"zero\" ofmt=6");
+        let (px, ids, done, work) = run(&text, false);
+        assert_eq!(ids, vec![1, 4]);
+        assert_eq!(done, work, "the host's progress ends at its end");
+        let (read_px, read_ids, read_done, _) = run(&text, true);
+        assert_eq!(read_ids, vec![1, 2, 3, 4]);
+        assert_eq!(read_done, work);
+        assert_eq!(px, read_px);
+        assert_eq!(px.first().map(|p| p.map(f32::from_bits)), Some([0.25, 0.5, 0.75, 1.0].map(crate::ops::compiled_16bit)));
+    }
+
+    #[test]
+    fn a_switch_picking_its_background_gives_what_it_gave_reading_its_foreground() {
+        // backgrounds: in steps; -0 everywhere; not finite; from -1.5 to 1.5; one output of several
+        let bgs = [
+            ("color r=0.25 g=0.5 b=0.75 ofmt=6", ""),
+            ("pixel_processor fn=\"minus_zero\" ofmt=4", ""),
+            (HUGE, ""),
+            ("pixel_processor fn=\"ramp\" ofmt=4", ""),
+            ("rgba_split in=@6", ".g"),
+        ];
+        // foregrounds and the format they hold: in the switch's steps, in 8-bit steps, not finite, in 16-bit steps at
+        // another size, not finite in a format a function sets (where the format the node names is 16 bits), and one
+        // output of several in the switch's steps
+        let huge_bound = format!("{} fn.ofmt=\"four\"", HUGE.replace("ofmt=4", "ofmt=6"));
+        let fgs = [
+            ("levels_mid in=@2 ofmt=6", "", Some(6)),
+            ("levels_mid in=@2 ofmt=5", "", Some(5)),
+            (HUGE, "", None),
+            ("levels_mid in=@2 ofmt=6 osize_log2_x=4 osize_log2_y=4", "", Some(6)),
+            (huge_bound.as_str(), "", None),
+            ("rgba_split in=@2 ofmt=6", ".g", Some(6)),
+        ];
+        // (with none, the opacity is 1)
+        let opacities = ["fn.opacity=\"zero\"", "opacity=0", "fn.opacity=\"minus_zero\"", "opacity=1", "opacity=0.5", ""];
+        let extras = ["", "tile_x=0.5", "crop_x1=0.5", "mask=@5"];
+        // a compiled switch; one in a graph that isn't compiled; a compiled blend that copies; another node with a
+        // background and a foreground
+        let kinds = [(false, "blend", 21), (true, "blend", 21), (false, "blend", 0), (false, "height_blend", 21)];
+        let (mut cases, mut skipped) = (0, 0);
+        for (b, bg) in bgs.iter().enumerate() {
+            for (f, (fg, fg_out, fg_format)) in fgs.iter().enumerate() {
+                for (o, opacity) in opacities.iter().enumerate() {
+                    for format in [6, 5, 4] {
+                        for extra in extras {
+                            for (plain, kind, mode) in kinds {
+                                let alpha_mode = (b + f + o + format as usize + mode as usize) % 5;
+                                let blend = format!("mode={mode} alpha_mode={alpha_mode} {opacity} ofmt={format} {extra}");
+                                let text = graph_of(plain, *bg, (fg, fg_out), kind, &blend);
+                                let (px, ids, done, work) = run(&text, false);
+                                let (read_px, read_ids, ..) = run(&text, true);
+                                assert_eq!(px, read_px, "{text}");
+                                assert!(read_ids.contains(&3), "{text}");
+                                let skips = !plain
+                                    && kind == "blend"
+                                    && mode == 21
+                                    && o < 3
+                                    && extra != "mask=@5"
+                                    && format != 4
+                                    && *fg_format == Some(format);
+                                assert_eq!(!ids.contains(&3), skips, "{ids:?}\n{text}");
+                                assert_eq!(!ids.contains(&2), skips || fg.contains("@6"), "{ids:?}\n{text}");
+                                assert_eq!(done, work, "{text}");
+                                cases += 1;
+                                skipped += usize::from(skips);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(skipped > 100 && cases > 10 * skipped, "{skipped} of {cases}");
+    }
+
+    #[test]
+    fn a_switch_in_a_subgraph_counts_for_nothing_at_the_top() {
+        // the host's progress counts the nodes of the graph it evaluates, not those a subgraph node runs
+        let text = "size 8\nsubgraph sw\nmeta compiled \"1\"\nnode 1 color r=0.25 g=0.5 b=0.75 ofmt=6\n\
+                    node 2 color r=1 g=0.5 b=0 ofmt=6\nnode 3 levels_mid in=@2 ofmt=6\n\
+                    node 4 blend bg=@1 fg=@3 mode=21 alpha_mode=1 opacity=0 ofmt=6\noutput o 4\nend\n\
+                    node 7 subgraph graph=\"sw\"\noutput o 7\n";
+        let (px, ids, done, work) = run(text, false);
+        let (read_px, read_ids, read_done, _) = run(text, true);
+        assert!(!ids.contains(&3) && read_ids.contains(&3), "{ids:?} {read_ids:?}");
+        assert_eq!(px, read_px);
+        assert_eq!((done, read_done), (work, work));
+    }
+
+    #[test]
+    fn the_editor_computes_every_node_as_before() {
+        // evaluating every node for its thumbnail computes each one where it did, the switch's foreground too
+        let text = graph("color r=0.25 g=0.5 b=0.75 ofmt=6", "levels_mid in=@2 ofmt=6", "alpha_mode=1 opacity=0 ofmt=6");
+        let g = Graph::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let order = |read: bool| {
+            let computed = Arc::new(Computed::default());
+            let ec = EvalContext { profiler: Some(computed.clone()), ..EvalContext::default() };
+            READ_FOREGROUND.with(|r| r.set(read));
+            let all = g.evaluate_all_in(&ec, 8, &[4]);
+            READ_FOREGROUND.with(|r| r.set(false));
+            assert!(all.errors.is_empty(), "{:?}", all.errors);
+            let ids = computed.0.lock().map(|ids| ids.clone()).unwrap_or_default();
+            (ids, all.thumbs.len())
+        };
+        let (ids, thumbs) = order(false);
+        assert_eq!((&ids, thumbs), (&order(true).0, order(true).1));
+        assert!(ids.iter().position(|&id| id == 3) < ids.iter().position(|&id| id == 4), "{ids:?}");
+    }
+
+    #[test]
+    fn the_odd_backgrounds_are_what_they_stand_for() {
+        // (the cases above read infinite and NaN values, -0 and values outside 0..1 where they say they do: check they are)
+        let bg = |bg: &str| run(&graph(bg, "levels_mid in=@2 ofmt=6", "").replace("output o 4", "output o 1"), true).0;
+        let huge = bg(HUGE);
+        assert!(huge.iter().all(|p| f32::from_bits(p[0]) == f32::INFINITY && f32::from_bits(p[2]).is_nan()), "{huge:?}");
+        let minus_zero = bg("pixel_processor fn=\"minus_zero\" ofmt=4");
+        assert!(minus_zero.iter().all(|p| p[0] == 0x8000_0000), "{minus_zero:?}");
+        let ramp = bg("pixel_processor fn=\"ramp\" ofmt=4");
+        assert!(ramp.iter().any(|p| f32::from_bits(p[0]) < 0.0) && ramp.iter().any(|p| f32::from_bits(p[0]) > 1.0), "{ramp:?}");
     }
 }
