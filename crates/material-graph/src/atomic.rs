@@ -375,21 +375,60 @@ pub(crate) fn box_blur<P: Pixel>(n: &Node, t: &Image<P>) -> Image<P> {
     }
 }
 
+/// What a `line_blur` node reads: its intensity, aspect, angle (with its sine and cosine), tiling and format.
+struct LineBlurSettings {
+    intensity: f32,
+    aspect: [f32; 2],
+    angle: f32,
+    sin_cos: (f32, f32),
+    tile: [bool; 2],
+    format: u32,
+}
+
+fn line_blur_settings(n: &Node) -> LineBlurSettings {
+    let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
+    let angle = f("angle", 0.0);
+    LineBlurSettings {
+        intensity: f("intensity", LINE_BLUR_DEFAULT_INTENSITY),
+        aspect: [f("aspect_x", 1.0), f("aspect_y", 1.0)],
+        angle,
+        sin_cos: math::sin_cos(angle * std::f32::consts::TAU),
+        tile: [f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5],
+        format: f("ofmt", 0.0).round() as u32,
+    }
+}
+
+fn line_blur_too_long(id: u32) -> Error {
+    Error::BadParam(id, format!("line blur longer than {MAX_SHEARED_SIDE} pixels"))
+}
+
 /// A `line_blur` node on an image of pixels `P`.
 pub(crate) fn line_blur_node<P: Pixel>(id: u32, n: &Node, t: &Image<P>) -> Result<Image<P>, Error> {
-    let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
-    let (i, tx, ty) = (f("intensity", LINE_BLUR_DEFAULT_INTENSITY), f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5);
-    let aspect = [f("aspect_x", 1.0), f("aspect_y", 1.0)];
-    let angle = f("angle", 0.0);
-    let format = f("ofmt", 0.0).round() as u32;
-    let (sn, cs) = math::sin_cos(angle * std::f32::consts::TAU);
+    let LineBlurSettings { intensity: i, aspect, angle, sin_cos: (sn, cs), tile: [tx, ty], format } = line_blur_settings(n);
     Ok(if sn.abs() < AXIS_SLACK {
         compiled_box_axis(t, i * aspect[0] * t.w as f32 / INTENSITY_SPAN, tx, format)
     } else if cs.abs() < AXIS_SLACK {
         transposed(&compiled_box_axis(&transposed(t), i * aspect[1] * t.h as f32 / INTENSITY_SPAN, ty, format))
     } else {
-        line_blur(t, i, aspect, angle, tx, ty).ok_or_else(|| Error::BadParam(id, format!("line blur longer than {MAX_SHEARED_SIDE} pixels")))?
+        line_blur(t, i, aspect, angle, tx, ty).ok_or_else(|| line_blur_too_long(id))?
     })
+}
+
+/// A `line_blur` node on the values alone of a grey image whose alpha is the same 1 or +0 everywhere: what
+/// [`line_blur_node`] draws in the first channel of (value, alpha) pairs, each channel blurred apart from the other, and
+/// that alpha in the second. `None` where the blur could change the alpha: along an axis, where the box rounds to the
+/// node's format; where the node's numbers are not finite; and where the line is longer than a sheared image can be
+/// (past that the shear's integers overflow: at an intensity of 1e30 the alpha came out changed). Off the axes the
+/// pixels mix by weights that keep a constant (`line_blurs_off_the_axes_keep_a_constant_alpha`): a lerp between equal
+/// values is the value, a short line weighs the pixel by 1 and its reads by `r - 0.5`, which with them sums to `2 r`
+/// exactly, and a long line's box sums in f64 come within far less than an f32 step of `2 r` times the value.
+pub(crate) fn line_blur_values(id: u32, n: &Node, t: &Image<f32>) -> Option<Result<Image<f32>, Error>> {
+    let LineBlurSettings { intensity, aspect, angle, sin_cos: (sn, cs), tile: [tx, ty], .. } = line_blur_settings(n);
+    let radii = [intensity * aspect[0] * t.w as f32 / INTENSITY_SPAN, intensity * aspect[1] * t.h as f32 / INTENSITY_SPAN];
+    // (a comparison with NaN is false)
+    let off_the_axes = sn.abs() >= AXIS_SLACK && cs.abs() >= AXIS_SLACK;
+    (off_the_axes && radii.iter().all(|r| r.abs() <= MAX_SHEARED_SIDE as f32))
+        .then(|| line_blur(t, intensity, aspect, angle, tx, ty).ok_or_else(|| line_blur_too_long(id)))
 }
 
 fn directional_warp_params(n: &Node) -> crate::accelerator::DirectionalWarpParams {
@@ -2911,5 +2950,84 @@ mod line_blur_rows_tests {
             !sums_exactly(1.0 / (1u64 << 29) as f64) && !sums_exactly(f64::NAN) && !sums_exactly(f64::INFINITY) && !sums_exactly((1u64 << 22) as f64)
         );
         assert!(sums_exactly(((1u64 << 22) - 1) as f64) && !sums_exactly(0.1));
+    }
+
+    /// Off the axes a line blur keeps an alpha that is the same 1 or +0 everywhere and blurs the values as it blurs the
+    /// first channel of (value, alpha) pairs: [`line_blur_values`] against the node on pairs, at angles on, near and off
+    /// the axes, lengths below a pixel to far past it, numbers that are not finite, and odd values.
+    #[test]
+    fn line_blurs_off_the_axes_keep_a_constant_alpha() {
+        // whether the values draw the pairs' first channel, the alpha kept; and whether the line was long (sheared)
+        fn check(n: &Node, t: &Image<f32>, a: f32) -> Option<bool> {
+            let pairs = Image { w: t.w, h: t.h, px: t.px.iter().map(|&v| [v, a]).collect() };
+            let values = line_blur_values(1, n, t)?;
+            match (values, line_blur_node(1, n, &pairs)) {
+                (Ok(v), Ok(p)) => {
+                    assert!(p.px.iter().all(|p| p[1].to_bits() == a.to_bits()), "alpha {a} {}x{} {:?}", t.w, t.h, n.nums);
+                    let first = Image { w: p.w, h: p.h, px: p.px.iter().map(|p| p[0]).collect() };
+                    assert_eq!(bits(&v), bits(&first), "{}x{} {:?}", t.w, t.h, n.nums);
+                }
+                (Err(_), Err(_)) => {}
+                (v, p) => panic!("{:?} {:?} {:?}", v.err(), p.err(), n.nums),
+            }
+            let s = line_blur_settings(n);
+            let (sn, cs) = s.sin_cos;
+            let r = |k: usize, size: usize| (s.intensity * s.aspect[k] * size as f32 / INTENSITY_SPAN - LINE_HALF_PIXEL).max(0.0);
+            Some((r(0, t.w) * cs).abs().max((r(1, t.h) * sn).abs()) >= 1.0)
+        }
+        let node = |nums: &[(&str, f32)]| Node {
+            kind: "line_blur".into(),
+            nums: nums.iter().map(|&(k, v)| (k.to_string(), v)).collect(),
+            ..Default::default()
+        };
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let angles = [0.0f32, 0.25, 0.5, 0.75, 0.125, 0.375, 0.25 + 1e-7, 1e-6, 0.3, -0.13, 1.0, f32::NAN, f32::INFINITY];
+        let intensities = [0.0f32, 0.01, 0.4, 1.0, 1.6, 3.0, 10.0, 40.0, 1e30, f32::NAN, f32::INFINITY];
+        // short lines and long ones
+        let mut kept = [0usize; 2];
+        for round in 0..1500 {
+            let (w, h) = (1 + rng.below(40) as usize, 1 + rng.below(33) as usize);
+            let angle = if round % 2 == 0 { angles[round / 2 % angles.len()] } else { rng.unit() * 2.0 - 0.5 };
+            let intensity = if round % 3 == 0 { intensities[round / 3 % intensities.len()] } else { rng.unit() * rng.unit() * 60.0 };
+            let n = node(&[
+                ("angle", angle),
+                ("intensity", intensity),
+                ("aspect_x", 0.25 + rng.unit() * 2.0),
+                ("aspect_y", 0.25 + rng.unit() * 2.0),
+                ("tile_x", rng.below(2) as f32),
+                ("tile_y", rng.below(2) as f32),
+                ("ofmt", [0.0, 5.0, 6.0][rng.below(3) as usize]),
+            ]);
+            let t: Image<f32> = image(w, h, &mut rng, round % 4 == 0);
+            let a = if rng.below(2) == 0 { 1.0 } else { 0.0 };
+            if let Some(long) = check(&n, &t, a) {
+                kept[usize::from(long)] += 1;
+            }
+        }
+        assert!(kept[0] > 200 && kept[1] > 200, "{kept:?}");
+        // long boxes on large images: sums of many ones in f64
+        for (w, h, angle, intensity, tile) in
+            [(512, 128, 0.1f32, 40.0f32, 1.0f32), (128, 512, 0.3, 120.0, 0.0), (1024, 64, 0.02, 200.0, 1.0), (300, 700, 0.61, 77.7, 0.0)]
+        {
+            let t: Image<f32> = image(w, h, &mut rng, false);
+            let n = node(&[("angle", angle), ("intensity", intensity), ("tile_x", tile), ("tile_y", 1.0 - tile)]);
+            assert_eq!(check(&n, &t, 1.0), Some(true), "{w}x{h} {angle} {intensity}");
+        }
+    }
+
+    /// A line blur repeats along both axes unless the node says otherwise.
+    #[test]
+    fn a_line_blur_repeats_by_default() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let t: Image<f32> = image(16, 12, &mut rng, false);
+        let blur = |tiles: &[(&str, f32)]| {
+            let mut nums: BTreeMap<String, f32> = [("angle".to_string(), 0.1f32), ("intensity".to_string(), 30.0)].into_iter().collect();
+            nums.extend(tiles.iter().map(|&(k, v)| (k.to_string(), v)));
+            bits(&line_blur_node(1, &Node { kind: "line_blur".into(), nums, ..Default::default() }, &t).unwrap())
+        };
+        let by_default = blur(&[]);
+        assert_eq!(by_default, blur(&[("tile_x", 1.0), ("tile_y", 1.0)]));
+        assert_ne!(by_default, blur(&[("tile_x", 0.0)]));
+        assert_ne!(by_default, blur(&[("tile_y", 0.0)]));
     }
 }

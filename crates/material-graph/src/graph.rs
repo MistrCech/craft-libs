@@ -4774,7 +4774,14 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
         // of 1 or +0
         "box_blur" if all_grey => grey("in").map(|t| from_pairs(after_compute(crate::atomic::box_blur(n, &pairs(t)), n, s, hs))),
         "line_blur" if all_grey => match grey("in") {
-            Some(t) => Some(from_pairs(after_compute(crate::atomic::line_blur_node(id, n, &pairs(t))?, n, s, hs))),
+            Some(t) => Some(match line_blur_grey(id, n, t, s, hs) {
+                Some(values) => {
+                    #[cfg(test)]
+                    grey_tests::VALUES_ONLY.with(|n| n.set(n.get() + 1));
+                    Computed::Grey(values?, t.alpha())
+                }
+                None => from_pairs(after_compute(crate::atomic::line_blur_node(id, n, &pairs(t))?, n, s, hs)),
+            }),
             None => None,
         },
         "dir_warp" | "grad_warp" => match (grey("in"), ins.get("map")) {
@@ -4899,6 +4906,15 @@ fn pairs(g: crate::tex::GreyIn) -> crate::tex::Image<[f32; 2]> {
         }
     });
     crate::tex::Image { w: g.width(), h: g.height(), px }
+}
+
+/// A `line_blur` node on the values alone of grey image `t`, where that is what it draws on (value, alpha) pairs: the
+/// blur keeps the alpha as it is ([`crate::atomic::line_blur_values`]), and [`after_compute`] neither resamples nor
+/// moves the result. (An empty result from pairs is opaque, whatever the alpha.)
+fn line_blur_grey(id: u32, n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> Option<Result<Grey, Error>> {
+    use crate::tex::Texels;
+    let as_computed = !t.is_empty() && (t.width(), t.height()) == (s, hs) && !rolls(n);
+    (as_computed && crate::tex::grey_alpha_ok(t.alpha())).then(|| crate::atomic::line_blur_values(id, n, &t.floats())).flatten()
 }
 
 /// (value, alpha) pairs as a result: grey when the alpha is the same 1 or +0 everywhere, else RGBA.
@@ -5641,6 +5657,8 @@ mod grey_tests {
         pub(super) static GREY_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// grey warps that read as a plan says
         pub(super) static PLANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// grey line blurs computed on their values alone
+        pub(super) static VALUES_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn bits(outs: &BTreeMap<String, Tex>) -> Vec<(String, Vec<u32>)> {
@@ -5792,6 +5810,41 @@ mod grey_tests {
             }
         });
         assert!(n > 300, "{n} grey runs");
+    }
+
+    /// A grey line blur off the axes runs on its values alone, its alpha kept, and draws the bits RGBA draws (at a size of
+    /// its own too: its input comes resized to it). Along an axis, or moved by a tile offset with a fraction, it runs on
+    /// (value, alpha) pairs.
+    #[test]
+    fn line_blurs_off_the_axes_run_on_the_values() {
+        let values_only = |set: &str| {
+            VALUES_ONLY.with(|c| c.set(0));
+            for compiled in [false, true] {
+                same(&format!("node 10 line_blur in=@2 {set}\noutput out 10\n"), 32, compiled);
+            }
+            VALUES_ONLY.with(std::cell::Cell::get)
+        };
+        for set in [
+            "intensity=0.4 angle=0.1",
+            "intensity=6 angle=0.37 tile_x=0",
+            "intensity=12 angle=0.6 ofmt=6",
+            "intensity=3 angle=0.3 tile_y=1",
+            "intensity=3 angle=0.1 osize_rel=-1",
+        ] {
+            assert!(values_only(set) > 0, "{set}");
+        }
+        for set in ["intensity=3 angle=0.25", "intensity=3 angle=0 ofmt=6", "intensity=3 angle=0.1 tile_x=0.5", "intensity=3 angle=0.1 tile_y=1.25"] {
+            assert_eq!(values_only(set), 0, "{set}");
+        }
+    }
+
+    /// An empty grey image goes by pairs: their empty result is opaque, whatever the alpha.
+    #[test]
+    fn an_empty_line_blur_runs_on_pairs() {
+        let n = Node { kind: "line_blur".into(), nums: [("angle".to_string(), 0.1f32)].into_iter().collect(), ..Default::default() };
+        let (empty, one) = (Grey { w: 0, h: 0, px: vec![] }, Grey { w: 1, h: 1, px: vec![0.5] });
+        assert!(line_blur_grey(1, &n, crate::tex::GreyIn::F(&empty, 0.0), 0, 0).is_none());
+        assert!(line_blur_grey(1, &n, crate::tex::GreyIn::F(&one, 0.0), 1, 1).is_some());
     }
 
     /// A slope blur's chain of warps along one map, grey (those after the second reading where its plan says) and RGBA:
