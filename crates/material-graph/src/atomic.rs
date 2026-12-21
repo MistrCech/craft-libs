@@ -880,62 +880,96 @@ fn reduced_per_axis<P: Pixel>(t: &Image<P>, w: usize, h: usize) -> Image<P> {
 /// Enlarged by doubling until it reaches the size: every new pixel 3/4 of the nearer pixel and 1/4 of the next. Measured:
 /// exact to 0.002 of an 8-bit step, where a single bilinear read of a 32 times larger image is 5 steps off on average.
 fn doubled_to<P: Pixel>(t: &Image<P>, w: usize, h: usize, tx: bool, ty: bool, format: u32) -> Image<P> {
+    // each doubling is a read of its own, held in the node's format: each value as it is made
+    match format {
+        // (a read rounded to 16 bits keeps its step through the format: the same value, for every f32 as
+        // `tex::fast_path_tests` checks)
+        COMPILED_16_BIT => doubled_held(t, w, h, tx, ty, |c| f32::from(crate::ops::read_rounded_16bit_step(c)) / STEPS_16 as f32),
+        COMPILED_8_BIT => doubled_held(t, w, h, tx, ty, |c| crate::ops::format_value(crate::ops::read_rounded(c), COMPILED_8_BIT)),
+        _ => doubled_held(t, w, h, tx, ty, |c| c),
+    }
+}
+
+/// [`doubled_to`] with each doubling's values through `hold`.
+fn doubled_held<P: Pixel>(t: &Image<P>, w: usize, h: usize, tx: bool, ty: bool, hold: impl Fn(f32) -> f32 + Sync + Copy) -> Image<P> {
     let mut o = t.clone();
     while o.w < w || o.h < h {
-        if o.w < w {
-            o = double_columns(&o, tx);
-        }
-        if o.h < h {
-            o = double_rows(&o, ty);
-        }
-        // each doubling is a read of its own, held in the node's format
-        if matches!(format, COMPILED_8_BIT | COMPILED_16_BIT) {
-            crate::ops::round_to_16bit_read(&mut o);
-            crate::ops::apply_format(&mut o, format);
-        }
+        o = match (o.w < w, o.h < h) {
+            (true, true) => double_rows(&double_columns(&o, tx, |c| c), ty, hold),
+            (true, false) => double_columns(&o, tx, hold),
+            (false, _) => double_rows(&o, ty, hold),
+        };
     }
     o
 }
 
-/// Twice the columns: [`double_rows`] across, without transposing the image there and back (the same values).
-fn double_columns<P: Pixel>(t: &Image<P>, wrap: bool) -> Image<P> {
+/// Twice the columns: [`double_rows`] across, without transposing the image there and back (the same values), each
+/// value through `hold`.
+fn double_columns<P: Pixel>(t: &Image<P>, wrap: bool, hold: impl Fn(f32) -> f32 + Sync) -> Image<P> {
     let (w, h) = (t.w, t.h);
     let mut o = Image::solid(2 * w, h, P::NONE);
-    let neighbour = |x: usize, left: bool| match (left, wrap) {
-        (true, true) => (x + w - 1) % w,
-        (true, false) => x.saturating_sub(1),
-        (false, true) => (x + 1) % w,
-        (false, false) => (x + 1).min(w - 1),
-    };
+    if w == 0 {
+        return o;
+    }
+    // (runs of whole rows)
     crate::par::for_each_run_mut(&mut o.px, 2 * w * 16, |start, chunk| {
-        for (i, d) in chunk.iter_mut().enumerate() {
-            let k = start + i;
-            let (col, y) = (k % (2 * w), k / (2 * w));
-            let (x, left) = (col / 2, col % 2 == 0);
-            let (a, b) = (t.px_at(y * w + x), t.px_at(y * w + neighbour(x, left)));
-            *d = a.zip(b, |a, b| DOUBLING_NEAR * a + DOUBLING_FAR * b);
+        for (r, out) in chunk.chunks_mut(2 * w).enumerate() {
+            let y = start / (2 * w) + r;
+            let row = t.px.get(y * w..y * w + w).unwrap_or_default();
+            let at = |x: usize| row.get(x).copied().unwrap_or(P::NONE);
+            for (x, [l, r]) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let left = if x > 0 {
+                    x - 1
+                } else if wrap {
+                    w - 1
+                } else {
+                    0
+                };
+                let right = if x + 1 < w {
+                    x + 1
+                } else if wrap {
+                    0
+                } else {
+                    w - 1
+                };
+                let a = at(x);
+                *l = a.zip(at(left), |a, b| hold(DOUBLING_NEAR * a + DOUBLING_FAR * b));
+                *r = a.zip(at(right), |a, b| hold(DOUBLING_NEAR * a + DOUBLING_FAR * b));
+            }
         }
     });
     o
 }
 
-/// Twice the rows.
-fn double_rows<P: Pixel>(t: &Image<P>, wrap: bool) -> Image<P> {
+/// Twice the rows, each value through `hold`.
+fn double_rows<P: Pixel>(t: &Image<P>, wrap: bool, hold: impl Fn(f32) -> f32 + Sync) -> Image<P> {
     let (w, h) = (t.w, t.h);
     let mut o = Image::solid(w, 2 * h, P::NONE);
-    let neighbour = |y: usize, up: bool| match (up, wrap) {
-        (true, true) => (y + h - 1) % h,
-        (true, false) => y.saturating_sub(1),
-        (false, true) => (y + 1) % h,
-        (false, false) => (y + 1).min(h - 1),
-    };
+    if w == 0 || h == 0 {
+        return o;
+    }
+    // (runs of whole rows)
     crate::tex::par_rows(&mut o.px, w, |start, chunk| {
-        for (i, d) in chunk.iter_mut().enumerate() {
-            let k = start + i;
-            let (x, row) = (k % w, k / w);
+        for (r, out) in chunk.chunks_mut(w).enumerate() {
+            let row = start / w + r;
             let (y, up) = (row / 2, row % 2 == 0);
-            let (a, b) = (t.px_at(y * w + x), t.px_at(neighbour(y, up) * w + x));
-            *d = a.zip(b, |a, b| DOUBLING_NEAR * a + DOUBLING_FAR * b);
+            let next = match (up, wrap) {
+                (true, true) => y.checked_sub(1).unwrap_or(h - 1),
+                (true, false) => y.saturating_sub(1),
+                (false, true) => {
+                    if y + 1 < h {
+                        y + 1
+                    } else {
+                        0
+                    }
+                }
+                (false, false) => (y + 1).min(h - 1),
+            };
+            let near = t.px.get(y * w..y * w + w).unwrap_or_default();
+            let far = t.px.get(next * w..next * w + w).unwrap_or_default();
+            for ((d, &a), &b) in out.iter_mut().zip(near).zip(far) {
+                *d = a.zip(b, |a, b| hold(DOUBLING_NEAR * a + DOUBLING_FAR * b));
+            }
         }
     });
     o
@@ -1583,7 +1617,7 @@ mod tests {
         }
         // doubling across without a transpose there and back, both ways at the edge
         for wrap in [false, true] {
-            let (a, b) = (double_columns(&t, wrap), transposed(&double_rows(&transposed(&t), wrap)));
+            let (a, b) = (double_columns(&t, wrap, |c| c), transposed(&double_rows(&transposed(&t), wrap, |c| c)));
             assert_eq!((a.w, a.h), (b.w, b.h));
             assert!(a.px.iter().flatten().zip(b.px.iter().flatten()).all(|(p, q)| p.to_bits() == q.to_bits()));
         }
@@ -2478,5 +2512,99 @@ mod transform_rows_tests {
             }
         }
         assert!(by_axis > 1000, "{by_axis} read by columns and rows");
+    }
+}
+
+#[cfg(test)]
+mod doubling_tests {
+    use super::*;
+    use crate::measured::{FORMAT_8_BIT, FORMAT_16_BIT};
+
+    /// The doubling as it was: pixel by pixel, each doubling held in the node's format by two passes over the image.
+    fn doubled_by_pixel<P: Pixel>(t: &Image<P>, w: usize, h: usize, tx: bool, ty: bool, format: u32) -> Image<P> {
+        let columns = |t: &Image<P>, wrap: bool| {
+            let (w, h) = (t.w, t.h);
+            let nb = |x: usize, left: bool| match (left, wrap) {
+                (true, true) => (x + w - 1) % w,
+                (true, false) => x.saturating_sub(1),
+                (false, true) => (x + 1) % w,
+                (false, false) => (x + 1).min(w - 1),
+            };
+            let px = (0..2 * w * h)
+                .map(|k| {
+                    let (col, y) = (k % (2 * w), k / (2 * w));
+                    let (x, left) = (col / 2, col % 2 == 0);
+                    t.px_at(y * w + x).zip(t.px_at(y * w + nb(x, left)), |a, b| DOUBLING_NEAR * a + DOUBLING_FAR * b)
+                })
+                .collect();
+            Image { w: 2 * w, h, px }
+        };
+        let rows = |t: &Image<P>, wrap: bool| {
+            let (w, h) = (t.w, t.h);
+            let nb = |y: usize, up: bool| match (up, wrap) {
+                (true, true) => (y + h - 1) % h,
+                (true, false) => y.saturating_sub(1),
+                (false, true) => (y + 1) % h,
+                (false, false) => (y + 1).min(h - 1),
+            };
+            let px = (0..2 * w * h)
+                .map(|k| {
+                    let (x, row) = (k % w, k / w);
+                    let (y, up) = (row / 2, row % 2 == 0);
+                    t.px_at(y * w + x).zip(t.px_at(nb(y, up) * w + x), |a, b| DOUBLING_NEAR * a + DOUBLING_FAR * b)
+                })
+                .collect();
+            Image { w, h: 2 * h, px }
+        };
+        let mut o = t.clone();
+        while o.w < w || o.h < h {
+            if o.w < w {
+                o = columns(&o, tx);
+            }
+            if o.h < h {
+                o = rows(&o, ty);
+            }
+            if matches!(format, COMPILED_8_BIT | COMPILED_16_BIT) {
+                crate::ops::round_to_16bit_read(&mut o);
+                crate::ops::apply_format(&mut o, format);
+            }
+        }
+        o
+    }
+
+    fn same<P: Pixel>(a: &Image<P>, b: &Image<P>) -> bool {
+        let bits = |t: &Image<P>| t.px.iter().flat_map(|p| p.rgba()).map(f32::to_bits).collect::<Vec<_>>();
+        (a.w, a.h) == (b.w, b.h) && bits(a) == bits(b)
+    }
+
+    /// Doubling a row at a time, each value held in the format as it is made, gives what doubling pixel by pixel and
+    /// holding the whole image after each doubling gives: small and odd sizes, one axis or both, to powers of two and
+    /// past them, edges that repeat or not, every format, RGBA and grey, values outside 0..1 and none.
+    #[test]
+    fn doubling_by_rows_is_doubling_by_pixels() {
+        let value = |i: usize| match i % 29 {
+            3 => -0.0,
+            7 => 1e30,
+            11 => -3.0,
+            13 => f32::NAN,
+            17 => 1.5,
+            _ => (i * 7919 % 65536) as f32 / 65535.0,
+        };
+        let mut cases = 0;
+        for (tw, th) in [(1, 1), (2, 3), (5, 1), (1, 4), (7, 5), (16, 16), (3, 33)] {
+            let rgba = Image { w: tw, h: th, px: (0..tw * th).map(|i| [value(i), value(i + 5), value(i + 12), value(i + 2)]).collect::<Vec<_>>() };
+            let grey = Image { w: tw, h: th, px: (0..tw * th).map(value).collect::<Vec<_>>() };
+            for (w, h) in [(tw, th), (2 * tw, th), (tw, 4 * th), (8 * tw, 2 * th), (3 * tw + 1, 2 * th + 1), (64, 64)] {
+                for (tx, ty) in [(true, true), (false, false), (true, false), (false, true)] {
+                    for format in [0, COMPILED_8_BIT, COMPILED_16_BIT, FORMAT_8_BIT, FORMAT_16_BIT, COMPILED_HALF] {
+                        let what = format!("{tw}x{th} to {w}x{h}, repeats {tx} {ty}, format {format}");
+                        assert!(same(&doubled_to(&rgba, w, h, tx, ty, format), &doubled_by_pixel(&rgba, w, h, tx, ty, format)), "RGBA {what}");
+                        assert!(same(&doubled_to(&grey, w, h, tx, ty, format), &doubled_by_pixel(&grey, w, h, tx, ty, format)), "grey {what}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 7 * 6 * 4 * 6);
     }
 }
