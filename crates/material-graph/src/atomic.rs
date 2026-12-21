@@ -500,30 +500,140 @@ pub(crate) fn grad_warp_along<P: Pixel>(n: &Node, t: &Image<P>, slopes: &Image<[
 
 /// [`grad_warp_along`] of the values of a grey image whose alpha is one value everywhere: a bilinear read of one value
 /// at a finite position gives that value (`a + (a - a) * f` is `a` for a weight `f` of 0 to 1), so its alpha stays its
-/// own. Held in `steps` where every value is one ([`crate::tex::grey_from_fn_at`], an alpha of 1 only); `None` when a
-/// position isn't finite.
+/// own. Held in `steps` where every value is one ([`crate::tex::grey_from_rows_at`], an alpha of 1 only); `None` when a
+/// position isn't finite. With `plan`, where each pixel reads, when it was worked out for this warp ([`WarpPlan`]).
 pub(crate) fn grad_warp_grey(
     n: &Node,
     t: &crate::tex::Grey,
     slopes: &Image<[f32; 2]>,
     steps: Option<&crate::tex::Steps>,
+    plan: Option<&WarpPlan>,
 ) -> Option<crate::tex::GreyOut> {
-    let warp = WarpReads::of(n);
+    let warp = GreyWarp { reads: WarpReads::of(n), t, slopes, odd: std::sync::atomic::AtomicBool::new(false) };
     let _span = prof("grad_warp.reads");
-    let odd = std::sync::atomic::AtomicBool::new(false);
-    let out = crate::tex::grey_from_fn_at(
+    let plan =
+        plan.filter(|p| std::ptr::eq(Rc::as_ptr(&p.slopes), slopes) && WarpPlanKey::of(n, t) == Some(p.key) && p.reads.len() == slopes.w * slopes.h);
+    if plan.is_some_and(|p| p.odd) {
+        return None;
+    }
+    let out = crate::tex::grey_from_rows_at(
         slopes.w,
         slopes.h,
-        |i, u, v| {
-            let (u, v) = warp.at(u, v, slopes.px.get(i).copied().unwrap_or_default());
-            if !(u.is_finite() && v.is_finite()) {
-                odd.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            warp.read(t, u, v)
+        |start, v, us, row| match plan.and_then(|p| p.reads.get(start..start + row.len())) {
+            Some(plan) => warp.planned_row(plan, start, v, us, row),
+            None => warp.row(start, v, us, row),
         },
         steps,
     );
-    (!odd.into_inner()).then_some(out)
+    (!warp.odd.into_inner()).then_some(out)
+}
+
+/// A grey `grad_warp` at work: how it reads, what, along which slopes, and whether a position it read at wasn't finite.
+struct GreyWarp<'a> {
+    reads: WarpReads,
+    t: &'a crate::tex::Grey,
+    slopes: &'a Image<[f32; 2]>,
+    odd: std::sync::atomic::AtomicBool,
+}
+
+impl GreyWarp<'_> {
+    /// Pixel `i` (counted row by row) at (`u`, `v`), as [`WarpReads::read`] gives it.
+    #[inline]
+    fn pixel(&self, i: usize, u: f32, v: f32) -> f32 {
+        let (u, v) = self.reads.at(u, v, self.slopes.px.get(i).copied().unwrap_or_default());
+        if !(u.is_finite() && v.is_finite()) {
+            self.odd.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.reads.read(self.t, u, v)
+    }
+
+    /// The pixels from `start` on of the row at `v`, whose columns' u are `us`, into `row`.
+    fn row(&self, start: usize, v: f32, us: &[f32], row: &mut [f32]) {
+        for ((x, o), &u) in row.iter_mut().enumerate().zip(us) {
+            *o = self.pixel(start + x, u, v);
+        }
+    }
+
+    /// [`GreyWarp::row`] with the reads of its pixels worked out already: `plan`, the row's part of a [`WarpPlan`].
+    fn planned_row(&self, plan: &[(u32, u16, u16)], start: usize, v: f32, us: &[f32], row: &mut [f32]) {
+        let t = self.t;
+        for (((x, o), &u), &(k, sx, sy)) in row.iter_mut().enumerate().zip(us).zip(plan) {
+            let k = k as usize;
+            *o = match (k != PLAN_DONE as usize).then(|| (t.px.get(k..k + 2), t.px.get(k + t.w..k + t.w + 2))) {
+                Some((Some(&[a, b]), Some(&[c, d]))) => {
+                    stepped_lerp(a, b, c, d, f32::from(sx) / WEIGHT_STEPS as f32, f32::from(sy) / WEIGHT_STEPS as f32)
+                }
+                _ => self.pixel(start + x, u, v),
+            };
+        }
+    }
+}
+
+/// Where each pixel of a grey `grad_warp` reads its input: worked out once for the warps after it that read the same
+/// way, as a slope blur's dozens do along one map (measured on a 1024 image, one thread: 8 ns a pixel to 2.5 for each of
+/// those; blur_slope's 96 warps 1053 to 343 ms).
+pub(crate) struct WarpPlan {
+    /// the warp it was worked out for, and the slopes it reads along
+    pub(crate) key: WarpPlanKey,
+    slopes: Rc<Image<[f32; 2]>>,
+    /// for each pixel (counted row by row): the first of the four texels its read takes and its weights across and down
+    /// in steps, as [`sample_stepped`] has them when all four are inside the input; [`PLAN_DONE`] where they aren't
+    reads: Vec<(u32, u16, u16)>,
+    /// whether a position wasn't finite
+    odd: bool,
+}
+
+/// No first texel: a read not all inside the input.
+const PLAN_DONE: u32 = u32::MAX;
+
+/// What makes the reads of two grey warps along the same slopes the same: their intensity and aspect (as bits), and the
+/// width, height and number of pixels of their input. Only where both axes repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WarpPlanKey {
+    reads: [u32; 3],
+    input: [usize; 3],
+}
+
+impl WarpPlanKey {
+    /// The key of `grad_warp` node `n` reading `t`; `None` when an axis doesn't repeat.
+    pub(crate) fn of(n: &Node, t: &crate::tex::Grey) -> Option<WarpPlanKey> {
+        let r = WarpReads::of(n);
+        (r.tile == [true, true])
+            .then_some(WarpPlanKey { reads: [r.k.to_bits(), r.aspect[0].to_bits(), r.aspect[1].to_bits()], input: [t.w, t.h, t.px.len()] })
+    }
+}
+
+impl WarpPlan {
+    /// The reads of `grad_warp` node `n` of an input as `key` has it, along `slopes`, for a result of their size.
+    pub(crate) fn new(n: &Node, key: WarpPlanKey, slopes: &Rc<Image<[f32; 2]>>) -> WarpPlan {
+        let reads = WarpReads::of(n);
+        let [tw, th, len] = key.input;
+        let (w, h) = (slopes.w.max(1), slopes.h.max(1));
+        let odd = std::sync::atomic::AtomicBool::new(false);
+        let _span = prof("grad_warp.plan");
+        let mut plan = vec![(PLAN_DONE, 0u16, 0u16); w * h];
+        // (the centres `Image::from_fn_at` gives the pixels)
+        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
+        // (pieces of whole rows)
+        crate::tex::par_rows(&mut plan, w, |start, chunk| {
+            for (r, row) in chunk.chunks_mut(w).enumerate() {
+                let v = ((start / w + r) as f32 + 0.5) / h as f32;
+                for ((i, p), &u) in (start + r * w..).zip(row).zip(&us) {
+                    let (u, v) = reads.at(u, v, slopes.px.get(i).copied().unwrap_or_default());
+                    if !(u.is_finite() && v.is_finite()) {
+                        odd.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let ((x, fx), (y, fy)) = (stepped_axis(u, tw), stepped_axis(v, th));
+                    // all four inside, as `sample_stepped` takes them (a weight is a whole number of steps, 0 to 256)
+                    let k = (y as usize).wrapping_mul(tw).wrapping_add(x as usize);
+                    if x >= 0 && y >= 0 && (x as usize) + 1 < tw && (y as usize) + 1 < th && k + tw + 2 <= len && k < PLAN_DONE as usize {
+                        *p = (k as u32, (fx * WEIGHT_STEPS as f32) as u16, (fy * WEIGHT_STEPS as f32) as u16);
+                    }
+                }
+            }
+        });
+        WarpPlan { key, slopes: slopes.clone(), reads: plan, odd: odd.into_inner() }
+    }
 }
 
 /// The background colour of a `transform_matrix` node: what it fades to past an edge that doesn't repeat.
@@ -907,9 +1017,13 @@ fn stepped_axis(a: f32, n: usize) -> (i64, f32) {
     // Its floor `f` gives both at once: the pixel is floor((f - 1) / 512) and the position rounded half up to a step
     // floor(f / 2), so the weight is that less the steps of the pixels before it (256 when it rounds up to the next one)
     let y = f64::from(a) * (n as f64 * 512.0) - 255.0;
-    if y.abs() < 9.007_199_254_740_992e15 {
-        let t = y as i64;
-        let f = t - i64::from(t as f64 > y);
+    // below 2^51 in size, adding 1.5 * 2^52 rounds it to a whole number, the nearest (an even one at a tie, as the
+    // sum's last bit then is), and leaves that number in the sum's low bits: its floor without a conversion to an
+    // integer and back (measured: a quarter less time for a pixel's two axes)
+    const ROUNDER: f64 = 6_755_399_441_055_744.0;
+    if y.abs() < 2_251_799_813_685_248.0 {
+        let s = y + ROUNDER;
+        let f = (s.to_bits() as i64 - ROUNDER.to_bits() as i64) - i64::from(s - ROUNDER > y);
         let i = (f - 1) >> 9;
         return (i, ((f >> 1) - (i << 8)) as f32 / 256.0);
     }
@@ -1437,6 +1551,20 @@ mod tests {
         sizes.extend((0..40).map(|_| 1 + (next() % 20_000) as usize));
         for n in sizes {
             let mut coords = vec![0.0f32, -0.0, 1.0, -1.0, 1e-30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9, -1e9, f32::MAX, f32::MIN];
+            // where the floor turns from adding a rounder to converting (2^51 half steps) and where that did (2^53)
+            for limit in [2_251_799_813_685_248.0f64, 9_007_199_254_740_992.0] {
+                let a = (limit / (n as f64 * 512.0)) as f32;
+                let mut b = a;
+                for _ in 0..8 {
+                    coords.extend([a, -a, b, -b]);
+                    b = b.next_up();
+                }
+                let mut b = a;
+                for _ in 0..8 {
+                    b = b.next_down();
+                    coords.extend([b, -b]);
+                }
+            }
             // tiny ones, where the half a pixel before the first centre is rounded off
             for k in 0..150 {
                 let a = math::powi(2.0f32, -k);
@@ -2113,5 +2241,90 @@ mod own_size_tests {
         let text = "size 64\nsubgraph f\nmeta kind \"function\"\nnode 2 f_own_size\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=64\nnode 5 f_div_large a=@3 b=@4\nnode 1 f_out in=@5\nend\nnode 1 color fn.r=\"f\" g=0 b=0 osize_log2_x=4 osize_log2_y=4\noutput o 1\n";
         let t = &crate::graph::Graph::parse(text).unwrap().evaluate(Some(64)).unwrap()["o"];
         assert_eq!(t.px[0][0], 0.25);
+    }
+}
+
+#[cfg(test)]
+mod warp_plan_tests {
+    use super::*;
+    use crate::measured::{FORMAT_8_BIT, FORMAT_16_BIT};
+    use crate::tex::{Grey, GreyOut, Steps};
+
+    fn bits(out: Option<GreyOut>) -> Option<(bool, Vec<u32>, u32)> {
+        out.map(|o| match o {
+            GreyOut::F(g, a) => (false, g.px.iter().map(|v| v.to_bits()).collect(), a.to_bits()),
+            GreyOut::Q(q) => (true, q.px.iter().map(|&k| u32::from(k)).collect(), q.div.to_bits()),
+        })
+    }
+
+    fn warp(intensity: f32, aspect: [f32; 2]) -> Node {
+        let mut n = Node { kind: "grad_warp".into(), ..Default::default() };
+        n.nums.insert("intensity".into(), intensity * INTENSITY_SPAN);
+        n.nums.insert("aspect_x".into(), aspect[0]);
+        n.nums.insert("aspect_y".into(), aspect[1]);
+        n
+    }
+
+    /// A grey warp reading as its plan says gives what it gives without one: inputs of several sizes, read for results of
+    /// others, moved a little, across the edges and to no finite position, in every way of holding the result.
+    #[test]
+    fn a_planned_grey_warp_is_the_warp() {
+        let grey = |w: usize, h: usize| Grey::from_fn(w, h, |u, v| ((0.5 + 0.45 * math::sin(u * 13.0 + v * 5.0)) * 65535.0).round() / 65535.0);
+        let map = Grey::from_fn(29, 23, |u, v| 0.5 + 0.4 * math::sin(u * 9.0) * math::cos(v * 7.0));
+        let mut steps = vec![None];
+        for fmt in [COMPILED_16_BIT, COMPILED_8_BIT, FORMAT_16_BIT, FORMAT_8_BIT] {
+            let div = if matches!(fmt, COMPILED_8_BIT | FORMAT_8_BIT) { STEPS_8 as f32 } else { STEPS_16 as f32 };
+            steps.extend([false, true].map(|read_rounding| Some(Steps { read_rounding, fmt, div })));
+        }
+        let (mut planned, mut done, mut odd) = (0, 0, 0);
+        for (tw, th) in [(31, 17), (64, 64), (8, 40), (1, 1), (2, 3)] {
+            let t = grey(tw, th);
+            for size in [[31, 17], [50, 9], [1, 1], [16, 16]] {
+                for intensity in [0.0, 0.0002, 0.003, 0.05, -0.4, 3.0, 1e30, f32::INFINITY, f32::NAN] {
+                    for aspect in [[1.0, 1.0], [0.25, -2.0]] {
+                        let n = warp(intensity, aspect);
+                        let slopes = Rc::new(grad_warp_slopes(&n, &map, size));
+                        let key = WarpPlanKey::of(&n, &t).unwrap();
+                        let plan = WarpPlan::new(&n, key, &slopes);
+                        planned += plan.reads.iter().filter(|r| r.0 != PLAN_DONE).count();
+                        done += plan.reads.iter().filter(|r| r.0 == PLAN_DONE).count();
+                        odd += usize::from(plan.odd);
+                        for st in &steps {
+                            let (a, b) =
+                                (grad_warp_grey(&n, &t, &slopes, st.as_ref(), None), grad_warp_grey(&n, &t, &slopes, st.as_ref(), Some(&plan)));
+                            assert!(bits(a) == bits(b), "{tw}x{th} to {size:?}, {intensity} {aspect:?}, {st:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(planned > 10_000 && done > 1000 && odd > 10, "{planned} planned, {done} not, {odd} odd");
+    }
+
+    /// A plan made for other reads (another intensity or aspect), another input or other slopes isn't followed; a warp
+    /// whose axes don't all repeat has none.
+    #[test]
+    fn a_plan_for_other_reads_is_not_followed() {
+        let wave = |a: f32, b: f32| Grey::from_fn(16, 16, move |u, v| 0.5 + 0.4 * math::sin(u * a) * math::cos(v * b));
+        let (map, other_map) = (wave(9.0, 7.0), wave(5.0, 11.0));
+        let (t, other_t) = (Grey::from_fn(16, 16, |u, v| math::sin(u * 20.0) * v), Grey::from_fn(16, 17, |u, v| math::sin(u * 20.0) * v));
+        let n = warp(0.05, [1.0, 1.0]);
+        let slopes = Rc::new(grad_warp_slopes(&n, &map, [16, 16]));
+        let plans: Vec<WarpPlan> = [n.clone(), warp(0.08, [1.0, 1.0]), warp(0.05, [1.5, 1.0]), warp(0.05, [1.0, 0.5])]
+            .iter()
+            .map(|n| WarpPlan::new(n, WarpPlanKey::of(n, &t).unwrap(), &slopes))
+            .collect();
+        let (along_other, fewer) = (grad_warp_slopes(&n, &other_map, [16, 16]), grad_warp_slopes(&n, &map, [16, 8]));
+        for (t, slopes) in [(&t, &*slopes), (&other_t, &*slopes), (&t, &along_other), (&t, &fewer)] {
+            for p in &plans {
+                assert!(bits(grad_warp_grey(&n, t, slopes, None, None)) == bits(grad_warp_grey(&n, t, slopes, None, Some(p))));
+            }
+        }
+        let keys: Vec<_> = plans.iter().map(|p| p.key).collect();
+        assert!(keys.iter().enumerate().all(|(i, a)| keys.iter().skip(i + 1).all(|b| a != b)), "{keys:?}");
+        assert_ne!(WarpPlanKey::of(&n, &t), WarpPlanKey::of(&n, &other_t));
+        let mut edge = warp(0.05, [1.0, 1.0]);
+        edge.nums.insert("tile_y".into(), 0.0);
+        assert_eq!(WarpPlanKey::of(&edge, &t), None);
     }
 }

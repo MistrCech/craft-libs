@@ -930,6 +930,10 @@ struct Slopes {
     tile: [bool; 2],
     size: [usize; 2],
     slopes: Arc<crate::tex::Image<[f32; 2]>>,
+    /// how the last grey warp along them read, and where its pixels read once a second warp read the same way after it
+    /// ([`SlopesCache::plan`])
+    last: Option<crate::atomic::WarpPlanKey>,
+    plan: Option<Arc<crate::atomic::WarpPlan>>,
 }
 
 impl SlopesCache {
@@ -956,9 +960,37 @@ impl SlopesCache {
         });
         // (a cancelled evaluation may have left them unfinished)
         if !crate::context::is_set(&crate::context::current_cancel()) {
-            *lock() = Some(Slopes { map: map.clone(), tile, size, slopes: slopes.clone() });
+            *lock() = Some(Slopes { map: map.clone(), tile, size, slopes: slopes.clone(), last: None, plan: None });
         }
         Some(slopes)
+    }
+
+    /// Where each pixel of grey `grad_warp` node `n` reads input `t` along `slopes` (the last ones [`SlopesCache::get`]
+    /// gave): worked out when the warp before it along them read the same way, as a slope blur's next warp does, and
+    /// kept for the warps after; `None` for the first warp to read so, whose reads cost nothing more then.
+    fn plan(&self, n: &Node, slopes: &Arc<crate::tex::Image<[f32; 2]>>, t: &crate::tex::Grey) -> Option<Arc<crate::atomic::WarpPlan>> {
+        let key = crate::atomic::WarpPlanKey::of(n, t)?;
+        let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut held = lock();
+            let held = held.as_mut().filter(|h| Arc::ptr_eq(&h.slopes, slopes))?;
+            if let Some(plan) = held.plan.as_ref().filter(|p| p.key == key) {
+                return Some(plan.clone());
+            }
+            if held.last != Some(key) {
+                // (a plan for other reads goes: one at a time)
+                (held.last, held.plan) = (Some(key), None);
+                return None;
+            }
+        }
+        // (found without the lock, as the slopes are)
+        let plan = Arc::new(crate::atomic::WarpPlan::new(n, key, slopes));
+        if !crate::context::is_set(&crate::context::current_cancel())
+            && let Some(held) = lock().as_mut().filter(|h| Arc::ptr_eq(&h.slopes, slopes))
+        {
+            held.plan = Some(plan.clone());
+        }
+        Some(plan)
     }
 }
 
@@ -4737,7 +4769,13 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
                 {
                     let a = t.alpha();
                     let steps = steps.filter(|_| a.to_bits() == 1.0f32.to_bits() && !rolls(n));
-                    match crate::atomic::grad_warp_grey(n, t.floats().as_ref(), slopes, steps) {
+                    let t = t.floats();
+                    let plan = ctx.slopes.plan(n, slopes, &t);
+                    #[cfg(test)]
+                    if plan.is_some() {
+                        grey_tests::PLANNED.with(|n| n.set(n.get() + 1));
+                    }
+                    match crate::atomic::grad_warp_grey(n, &t, slopes, steps, plan.as_deref()) {
                         Some(crate::tex::GreyOut::Q(q)) => return Ok(Some(Computed::Stepped(q))),
                         Some(crate::tex::GreyOut::F(out, _)) => return Ok(Some(Computed::Grey(after_compute(out, n, s, hs), a))),
                         None => {}
@@ -5549,6 +5587,8 @@ mod grey_tests {
         pub(super) static RGBA_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// nodes computed grey
         pub(super) static GREY_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// grey warps that read as a plan says
+        pub(super) static PLANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn bits(outs: &BTreeMap<String, Tex>) -> Vec<(String, Vec<u32>)> {
@@ -5700,6 +5740,35 @@ mod grey_tests {
             }
         });
         assert!(n > 300, "{n} grey runs");
+    }
+
+    /// A slope blur's chain of warps along one map, grey (those after the second reading where its plan says) and RGBA:
+    /// the same bits, with a warp that reads otherwise and one along another map among them.
+    #[test]
+    fn a_chain_of_warps_grey_is_rgba() {
+        PLANNED.with(|c| c.set(0));
+        for compiled in [false, true] {
+            for fmt in ["", " ofmt=5", " ofmt=6"] {
+                for set in ["intensity=2", "intensity=0.4 aspect_x=0.5 aspect_y=3", "intensity=40"] {
+                    let mut body = String::new();
+                    // (ids from 30: `same` puts other sources in place of @1 and @2)
+                    for id in 30..38 {
+                        // (other reads at 33: no plan there nor at 34, one again at 35; another map at 36, and new
+                        // slopes for 37)
+                        let (map, set) = match id {
+                            33 => ("@1", "intensity=1.3"),
+                            36 => ("@4", set),
+                            _ => ("@1", set),
+                        };
+                        let input = if id == 30 { 2 } else { id - 1 };
+                        body += &format!("node {id} grad_warp in=@{input} map={map} {set}{fmt}\n");
+                    }
+                    same(&format!("{body}output a 32\noutput b 37\n"), 32, compiled);
+                }
+            }
+        }
+        let planned = PLANNED.with(std::cell::Cell::get);
+        assert!(planned > 50, "{planned} planned warps");
     }
 
     #[test]

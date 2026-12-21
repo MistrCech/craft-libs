@@ -230,6 +230,12 @@ impl<P: Pixel> Image<P> {
     /// As [`Image::from_fn_with`], `f` filling a row at a time: given the state, the row's v, every column's u and the row,
     /// it puts in each pixel what [`Image::from_fn_with`]'s `f` gives there. The same pieces, states and values.
     pub fn from_rows_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, &[f32], &mut [P]) + Sync>(w: usize, h: usize, init: I, f: F) -> Image<P> {
+        Image::from_rows(w, h, init, |state, _, v, us, row| f(state, v, us, row))
+    }
+
+    /// The work of [`Image::from_rows_with`]: `f` with the state and the index of the row's first pixel too (counted
+    /// row by row), so that it can fill a row as [`Image::from_fn_at`]'s `f` would.
+    fn from_rows<S, I: Fn() -> S + Sync, F: Fn(&mut S, usize, f32, &[f32], &mut [P]) + Sync>(w: usize, h: usize, init: I, f: F) -> Image<P> {
         let w = w.max(1);
         let h = h.max(1);
         let mut px = vec![P::NONE; w * h];
@@ -244,7 +250,7 @@ impl<P: Pixel> Image<P> {
                     return;
                 }
                 let v = ((first / w + r) as f32 + 0.5) / h as f32;
-                f(&mut state, v, &us, row);
+                f(&mut state, first + r * w, v, &us, row);
                 for p in row.iter_mut() {
                     *p = p.each(san);
                 }
@@ -498,6 +504,53 @@ mod fast_path_tests {
                 assert_eq!(t.at(x, y), t.px[y.rem_euclid(3) as usize * 5 + x.rem_euclid(5) as usize], "{x} {y}");
             }
         }
+    }
+
+    /// A grey image made a row at a time is the one made a pixel at a time: each value made finite, then held in the
+    /// format's steps when every value is one, else as floats; values past every range and not finite among them (which
+    /// held as they are would be no step, or another one).
+    #[test]
+    fn a_grey_image_by_rows_is_the_image_by_pixels() {
+        use crate::measured::{COMPILED_8_BIT, COMPILED_16_BIT, FORMAT_8_BIT, FORMAT_16_BIT, STEPS_8, STEPS_16};
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -3.0, -0.0, 0.3, 1.0, 0.5 / 65535.0];
+        let value = |i: usize, u: f32, v: f32, odd_ones: bool| if odd_ones && i % 7 == 3 { odd[(i / 7) % odd.len()] } else { u * v };
+        let mut steps = vec![None];
+        for fmt in [COMPILED_16_BIT, COMPILED_8_BIT, FORMAT_16_BIT, FORMAT_8_BIT] {
+            let div = if matches!(fmt, COMPILED_8_BIT | FORMAT_8_BIT) { STEPS_8 as f32 } else { STEPS_16 as f32 };
+            steps.extend([false, true].map(|read_rounding| Some(Steps { read_rounding, fmt, div })));
+        }
+        let (mut stepped, mut floats) = (0, 0);
+        for (w, h) in [(13, 9), (1, 1), (0, 4), (300, 2)] {
+            for odd_ones in [false, true] {
+                // by pixels: their centres as `Image::from_fn_at` gives them
+                let px = Image::<f32>::from_fn_at(w, h, |i, u, v| value(i, u, v, odd_ones));
+                for st in &steps {
+                    let by_rows = grey_from_rows_at(
+                        w,
+                        h,
+                        |start, v, us, row| row.iter_mut().zip(us).enumerate().for_each(|(x, (o, &u))| *o = value(start + x, u, v, odd_ones)),
+                        st.as_ref(),
+                    );
+                    let held = st.and_then(|st| px.px.iter().map(|&v| st.step(v)).collect::<Option<Vec<u16>>>());
+                    match (by_rows, held) {
+                        (GreyOut::Q(q), Some(k)) => {
+                            assert!((q.w, q.h, q.alpha.to_bits()) == (px.w, px.h, 1.0f32.to_bits()) && q.px == k, "{w}x{h} {st:?}");
+                            stepped += 1;
+                        }
+                        (GreyOut::F(g, a), None) => {
+                            let same = g.px.iter().zip(&px.px).all(|(a, b)| a.to_bits() == b.to_bits());
+                            assert!((g.w, g.h, a.to_bits()) == (px.w, px.h, 1.0f32.to_bits()) && same, "{w}x{h} {st:?}");
+                            floats += 1;
+                        }
+                        (GreyOut::Q(_), None) => panic!("{w}x{h} {st:?}: held in steps, though a value is none"),
+                        (GreyOut::F(..), Some(_)) => panic!("{w}x{h} {st:?}: floats, though every value is a step"),
+                    }
+                }
+            }
+        }
+        // (floats without steps, and where a plain 8- or 16-bit format keeps a -0 as it is, which is no step: two sizes
+        // have one, read unrounded)
+        assert!(stepped == 60 && floats == 12, "{stepped} stepped, {floats} floats");
     }
 }
 
@@ -1077,6 +1130,24 @@ pub(crate) fn grey_from_rows_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, &[f
     f: F,
     steps: Option<&Steps>,
 ) -> GreyOut {
+    grey_from_rows(w, h, init, |state, _, v, us, row| f(state, v, us, row), steps)
+}
+
+/// [`Image::from_fn_at`] for a grey image of alpha 1 with `f` filling a row at a time, held in `steps` when every value
+/// is one (else as floats): `f` is given the index of the row's first pixel (counted row by row), its v, every column's
+/// u and the row, and puts in each pixel what [`Image::from_fn_at`]'s `f` gives there. The same pieces and values.
+pub(crate) fn grey_from_rows_at<F: Fn(usize, f32, &[f32], &mut [f32]) + Sync>(w: usize, h: usize, f: F, steps: Option<&Steps>) -> GreyOut {
+    grey_from_rows(w, h, || (), |_, start, v, us, row| f(start, v, us, row), steps)
+}
+
+/// The work of [`grey_from_rows_with`] and [`grey_from_rows_at`], as [`Image::from_rows`] does it.
+fn grey_from_rows<S, I: Fn() -> S + Sync, F: Fn(&mut S, usize, f32, &[f32], &mut [f32]) + Sync>(
+    w: usize,
+    h: usize,
+    init: I,
+    f: F,
+    steps: Option<&Steps>,
+) -> GreyOut {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let (w, h) = (w.max(1), h.max(1));
     if let Some(st) = steps {
@@ -1092,61 +1163,19 @@ pub(crate) fn grey_from_rows_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, &[f
                     return;
                 }
                 let v = ((first / w + r) as f32 + 0.5) / h as f32;
-                f(&mut state, v, &us, &mut vals);
-                for (p, &x) in row.iter_mut().zip(&vals) {
-                    match st.step(san(x)) {
-                        Some(q) => *p = q,
-                        None => {
-                            off.store(true, Relaxed);
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-        if !off.load(Relaxed) {
-            return GreyOut::Q(Grey16 { w, h, px, div: st.div, alpha: 1.0 });
-        }
-    }
-    GreyOut::F(Grey::from_rows_with(w, h, init, f), 1.0)
-}
-
-/// [`Image::from_fn_at`] for a grey image of alpha 1, held in `steps` when every value is one (else as floats): the same
-/// pieces and values, `f` given each pixel's index (counted row by row) and centre.
-pub(crate) fn grey_from_fn_at<F: Fn(usize, f32, f32) -> f32 + Sync>(w: usize, h: usize, f: F, steps: Option<&Steps>) -> GreyOut {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    let (w, h) = (w.max(1), h.max(1));
-    if let Some(st) = steps {
-        let off = AtomicBool::new(false);
-        let mut px = vec![0u16; w * h];
-        let rows_per = h.div_ceil(crate::par::helpers() + 1);
-        let cancel = &crate::context::current_cancel();
-        // each column's u once, as in `Image::from_fn_at`
-        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
-        crate::par::for_each_run_mut(&mut px, rows_per * w, |first, chunk| {
-            // (runs are whole rows)
-            for (r, row) in chunk.chunks_mut(w).enumerate() {
-                if crate::context::is_set(cancel) || off.load(Relaxed) {
+                f(&mut state, first + r * w, v, &us, &mut vals);
+                vals.iter_mut().for_each(|x| *x = san(*x));
+                if !st.steps_into(&vals, row) {
+                    off.store(true, Relaxed);
                     return;
                 }
-                let v = ((first / w + r) as f32 + 0.5) / h as f32;
-                let start = first + r * w;
-                for ((x, p), &u) in row.iter_mut().enumerate().zip(&us) {
-                    match st.step(san(f(start + x, u, v))) {
-                        Some(q) => *p = q,
-                        None => {
-                            off.store(true, Relaxed);
-                            return;
-                        }
-                    }
-                }
             }
         });
         if !off.load(Relaxed) {
             return GreyOut::Q(Grey16 { w, h, px, div: st.div, alpha: 1.0 });
         }
     }
-    GreyOut::F(Grey::from_fn_at(w, h, f), 1.0)
+    GreyOut::F(Grey::from_rows(w, h, init, f), 1.0)
 }
 
 /// Where a kernel puts the pixels `f(u, v)` of its `w` x `h` result: an image of them ([`Image::from_fn`]), or a grey
