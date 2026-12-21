@@ -2363,8 +2363,15 @@ pub fn quantize_color_full(
 /// nodes hold them ([`compiled_8bit`], [`compiled_16bit`], [`compiled_half`]), anything else = 32 bit float (untouched).
 /// Alpha is treated like the colour channels. The codes are in [`crate::measured`].
 pub fn apply_format<P: crate::tex::Pixel>(t: &mut crate::tex::Image<P>, fmt: u32) {
-    if matches!(fmt, FORMAT_8_BIT | FORMAT_16_BIT | FORMAT_HALF | COMPILED_8_BIT | COMPILED_16_BIT | COMPILED_HALF) {
-        map_channels(t, |c| format_value(c, fmt));
+    // a loop of its own for each format, not a choice per value
+    match fmt {
+        FORMAT_8_BIT => map_channels(t, |c| format_value(c, FORMAT_8_BIT)),
+        FORMAT_16_BIT => map_channels(t, |c| format_value(c, FORMAT_16_BIT)),
+        FORMAT_HALF => map_channels(t, |c| format_value(c, FORMAT_HALF)),
+        COMPILED_8_BIT => map_channels(t, compiled_8bit),
+        COMPILED_16_BIT => map_channels(t, compiled_16bit),
+        COMPILED_HALF => map_channels(t, compiled_half),
+        _ => {}
     }
 }
 
@@ -2436,8 +2443,8 @@ pub fn compiled_16bit(v: f32) -> f32 {
 /// The 16-bit step [`compiled_16bit`] gives `v`: that value is this step over 65535.
 pub fn compiled_16bit_step(v: f32) -> u16 {
     // not negative: the cast cuts off as floor() does (NaN gives 0 either way); at most 2^20, so a cast to 32 bits, which
-    // is cheaper than one to 64 bits unsigned
-    let fine = u64::from((f64::from(v.clamp(0.0, 1.0)) * FINE_16 as f64) as u32);
+    // is cheaper than one to 64 bits unsigned. In single precision: times 2^20 is exact.
+    let fine = u64::from((v.clamp(0.0, 1.0) * FINE_16 as f32) as u32);
     // (at most 65535: `fine` is at most 2^20)
     ((STEPS_16 as u64 * fine + FINE_16_TIE_DOWN) >> FINE_16_BITS) as u16
 }
@@ -2481,6 +2488,41 @@ mod compiled_format_tests {
         }));
         for x in v {
             assert_eq!(super::compiled_16bit(x).to_bits(), old(x).to_bits(), "{x:e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "every f32: some seconds"]
+    fn sixteen_bit_nodes_cut_in_single_precision_as_in_double_for_every_f32() {
+        use rayon::prelude::*;
+        let double = |v: f32| {
+            let fine = (f64::from(v.clamp(0.0, 1.0)) * 1_048_576.0) as u32;
+            ((65535 * u64::from(fine) + 524_287) >> 20) as u16
+        };
+        let bad = (0..=u32::MAX).into_par_iter().filter(|b| super::compiled_16bit_step(f32::from_bits(*b)) != double(f32::from_bits(*b))).count();
+        assert_eq!(bad, 0);
+    }
+
+    /// Every format through [`super::apply_format`], RGBA and grey, is [`super::format_value`] of each value.
+    #[test]
+    fn a_format_applied_is_each_values_format_value() {
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, -3.0, 1.0, 1.0e30, 70000.0, 1.0e-30, 0.5, 0.123_456_7];
+        let rgba = super::Tex::from_fn(37, 11, |u, v| [u * 1.4 - 0.2, v, crate::math::sin(u * 997.0 + v), u * v * 3.0]);
+        let mut rgba_odd = rgba.clone();
+        for (i, c) in odd.iter().enumerate() {
+            rgba_odd.px[i * 3] = [*c, odd[(i + 5) % odd.len()], *c, odd[(i + 7) % odd.len()]];
+        }
+        let grey = crate::tex::Grey::from_fn(29, 13, |u, v| crate::math::sin(u * 31.0 + v * 7.0) * 1.3);
+        for fmt in 0..=9 {
+            for t in [&rgba, &rgba_odd] {
+                let mut got = t.clone();
+                super::apply_format(&mut got, fmt);
+                let want = t.px.iter().flatten().map(|c| super::format_value(*c, fmt).to_bits());
+                assert!(got.px.iter().flatten().map(|c| c.to_bits()).eq(want), "format {fmt}");
+            }
+            let mut got = grey.clone();
+            super::apply_format(&mut got, fmt);
+            assert!(got.px.iter().map(|c| c.to_bits()).eq(grey.px.iter().map(|c| super::format_value(*c, fmt).to_bits())), "grey, format {fmt}");
         }
     }
 
