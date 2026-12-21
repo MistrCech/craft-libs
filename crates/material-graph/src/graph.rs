@@ -1919,9 +1919,9 @@ impl Graph {
         }
         let keep: Vec<u32> = outs.iter().map(|o| o.2).collect();
         let mut cache = Cache::for_graph(self, &keep, false, &ec.live);
+        let roots: Vec<(u32, Option<&str>)> = outs.iter().map(|(_, _, id)| (*id, None)).collect();
         let mut res = BTreeMap::new();
-        for (_, name, id) in &outs {
-            let t = eval_node(self, *id, &ctx, ext, &mut cache)?;
+        for ((_, name, id), t) in outs.iter().zip(eval_roots(self, &roots, &ctx, ext, &mut cache)?) {
             res.insert(name.clone(), (*id, t));
         }
         if ec.logging.memory {
@@ -2580,6 +2580,294 @@ fn eval_node_out(g: &Graph, id: u32, out: Option<&str>, ctx: &Ctx, ext: &[Option
     }
 }
 
+/// How many nodes of one evaluation [`eval_roots`] computes at once: a quarter of the pool's threads, at least two (a
+/// node runs on many threads itself; the others fill in where it runs on few, and each holds what it works on). One at a
+/// time with a single thread, when an accelerator holds results on its device (its queue takes one node's passes after
+/// another's), and when the editor keeps every result or a thumbnail of it.
+fn node_jobs(ctx: &Ctx, cache: &Cache) -> usize {
+    #[cfg(test)]
+    match side_tests::SIDE_BY_SIDE.with(std::cell::Cell::get) {
+        side_tests::AS_BUILT => {}
+        most => return most,
+    }
+    if ctx.ec.accelerator.is_some() || cache.persist.is_some() || cache.thumbs.is_some() {
+        return 1;
+    }
+    match crate::par::helpers() + 1 {
+        1 => 1,
+        threads => (threads / 4).max(2),
+    }
+}
+
+/// A node [`eval_roots`] computes.
+struct Job<'g> {
+    /// the node, until it starts
+    pending: Option<Box<Pending<'g>>>,
+    /// its inputs computed in this evaluation: the slot and the result read
+    reads: Vec<(String, u32)>,
+    /// how many of `reads` are not in yet
+    waiting: usize,
+    /// the nodes reading its result, once per read
+    readers: Vec<usize>,
+    /// its place in the order the walk of [`eval_node_out`] computes nodes in (`usize::MAX` while not walked through)
+    place: usize,
+    /// one of the results asked for: kept here
+    root: bool,
+    result: Option<NodeValue>,
+}
+
+/// A result asked of [`eval_roots`]: there before it started, or a node's.
+enum Root {
+    Value(NodeValue),
+    Job(usize),
+}
+
+/// The nodes evaluating some results computes, walked through as [`eval_node_out`] walks them.
+struct Plan<'g> {
+    jobs: Vec<Job<'g>>,
+    roots: Vec<Root>,
+    /// an error looking at a node, and how many nodes the walk computes before it
+    fail: Option<(usize, Error)>,
+}
+
+impl<'g> Plan<'g> {
+    fn add(&mut self, p: Box<Pending<'g>>, index: &mut HashMap<u32, usize>) -> usize {
+        let j = self.jobs.len();
+        index.insert(p.key, j);
+        self.jobs.push(Job { pending: Some(p), reads: Vec::new(), waiting: 0, readers: Vec::new(), place: usize::MAX, root: false, result: None });
+        j
+    }
+
+    /// Node `j` reads `source`'s result in `slot`.
+    fn read(&mut self, j: usize, slot: String, source: usize) {
+        let Some(key) = self.jobs.get(source).and_then(|s| s.pending.as_ref()).map(|p| p.key) else { return };
+        if let Some(s) = self.jobs.get_mut(source) {
+            s.readers.push(j);
+        }
+        if let Some(job) = self.jobs.get_mut(j) {
+            job.reads.push((slot, key));
+            job.waiting += 1;
+        }
+    }
+}
+
+/// Walks the nodes evaluating `roots` computes, as [`eval_node_out`] does one root after another, computing none.
+fn plan_nodes<'g>(g: &'g Graph, roots: &[(u32, Option<&str>)], ctx: &Ctx<'g>, cache: &mut Cache) -> Plan<'g> {
+    let mut plan = Plan { jobs: Vec::new(), roots: Vec::new(), fail: None };
+    let mut index: HashMap<u32, usize> = HashMap::new();
+    let mut placed = 0;
+    for (id, out) in roots {
+        let key = cache_key(g, *id, *out);
+        let mut stack = match index.get(&key) {
+            Some(&j) => {
+                if let Some(job) = plan.jobs.get_mut(j) {
+                    job.root = true;
+                }
+                plan.roots.push(Root::Job(j));
+                continue;
+            }
+            None => match start_node(g, *id, *out, ctx, cache) {
+                Err(e) => {
+                    plan.fail = Some((placed, e));
+                    return plan;
+                }
+                Ok(Start::Done(t)) => {
+                    plan.roots.push(Root::Value(t));
+                    continue;
+                }
+                Ok(Start::Todo(p)) => {
+                    let j = plan.add(p, &mut index);
+                    if let Some(job) = plan.jobs.get_mut(j) {
+                        job.root = true;
+                    }
+                    plan.roots.push(Root::Job(j));
+                    vec![j]
+                }
+            },
+        };
+        while let Some(&top) = stack.last() {
+            let link = match plan.jobs.get_mut(top).and_then(|job| job.pending.as_mut()) {
+                Some(p) => p.links.get(p.next).cloned().inspect(|_| p.next += 1),
+                None => None,
+            };
+            let Some((slot, rid, want)) = link else {
+                stack.pop();
+                if let Some(job) = plan.jobs.get_mut(top) {
+                    job.place = placed;
+                }
+                placed += 1;
+                continue;
+            };
+            let source = match index.get(&cache_key(g, rid, want.as_deref())) {
+                Some(&j) => j,
+                None => match start_node(g, rid, want.as_deref(), ctx, cache) {
+                    Err(e) => {
+                        plan.fail = Some((placed, e));
+                        return plan;
+                    }
+                    Ok(Start::Done(t)) => {
+                        if let Some(p) = plan.jobs.get_mut(top).and_then(|job| job.pending.as_mut()) {
+                            p.ins.insert(slot, t);
+                        }
+                        continue;
+                    }
+                    Ok(Start::Todo(p)) => {
+                        let j = plan.add(p, &mut index);
+                        stack.push(j);
+                        j
+                    }
+                },
+            };
+            plan.read(top, slot, source);
+        }
+    }
+    plan
+}
+
+/// The nodes of [`eval_roots`] while they are computed.
+struct Run<'g, 'c> {
+    jobs: Vec<Job<'g>>,
+    /// the nodes whose inputs are all in, by place
+    ready: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize)>>,
+    running: usize,
+    /// where the walk meets the first error found: (place, 0) before the node at the place is computed (looking at a
+    /// node failed), (place, 1) computing it
+    stop: (usize, u8),
+    error: Option<Error>,
+    cache: &'c mut Cache,
+}
+
+/// What the threads computing the nodes of [`eval_roots`] share.
+struct Side<'s, 'g, 'c> {
+    g: &'s Graph,
+    ctx: &'s Ctx<'s>,
+    ext: &'s [Option<Val>],
+    run: &'s Mutex<Run<'g, 'c>>,
+    most: usize,
+}
+
+impl<'s, 'g: 's, 'c> Side<'s, 'g, 'c> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Run<'g, 'c>> {
+        self.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Starts the nodes whose inputs are in, lowest place first, while fewer than `most` run.
+    fn start(&'s self, s: &rayon::Scope<'s>) {
+        let mut taken = Vec::new();
+        {
+            let mut guard = self.lock();
+            let run = &mut *guard;
+            while run.running < self.most {
+                let Some(&std::cmp::Reverse((place, j))) = run.ready.peek() else { break };
+                // (only what the walk computes before its first error)
+                if (place, 1) >= run.stop {
+                    break;
+                }
+                run.ready.pop();
+                let Some(job) = run.jobs.get_mut(j) else { continue };
+                let Some(mut p) = job.pending.take() else { continue };
+                for (slot, key) in &job.reads {
+                    if let Some(t) = run.cache.map.get(key) {
+                        p.ins.insert(slot.clone(), t.clone());
+                    }
+                }
+                run.running += 1;
+                taken.push((j, place, p));
+            }
+        }
+        for (j, place, p) in taken {
+            s.spawn(move |s| self.run_job(s, j, place, p));
+        }
+    }
+
+    /// Computes node `j` (at `place`) and stores it, then starts what it let start.
+    fn run_job(&'s self, s: &rayon::Scope<'s>, j: usize, place: usize, p: Box<Pending<'g>>) {
+        let done = crate::context::scoped(self.ctx.ec, || compute_pending(self.g, *p, self.ctx, self.ext));
+        {
+            let mut guard = self.lock();
+            let run = &mut *guard;
+            run.running -= 1;
+            match done.and_then(|done| crate::context::scoped(self.ctx.ec, || store_computed(self.g, done, self.ctx, run.cache))) {
+                Ok(t) => {
+                    let readers = match run.jobs.get_mut(j) {
+                        Some(job) => {
+                            if job.root {
+                                job.result = Some(t);
+                            }
+                            // (the results it read that nothing else will now)
+                            for (_, key) in &job.reads {
+                                let cache = &mut *run.cache;
+                                let Some(h) = cache.held.get_mut(key) else { continue };
+                                *h = h.saturating_sub(1);
+                                if *h == 0 && cache.left.get(key).is_none_or(|c| *c == 0) && !cache.keep.contains(key) {
+                                    cache.drop_entry(*key);
+                                }
+                            }
+                            std::mem::take(&mut job.readers)
+                        }
+                        None => Vec::new(),
+                    };
+                    for r in readers {
+                        if let Some(job) = run.jobs.get_mut(r) {
+                            job.waiting = job.waiting.saturating_sub(1);
+                            if job.waiting == 0 {
+                                run.ready.push(std::cmp::Reverse((job.place, r)));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if (place, 1) < run.stop {
+                        run.stop = (place, 1);
+                        run.error = Some(e);
+                    }
+                }
+            }
+        }
+        self.start(s);
+    }
+}
+
+/// The results of `roots` (a node and the output read), in order: what [`eval_node_out`] gives for one after another,
+/// with nodes whose inputs are in computed side by side ([`node_jobs`] at once).
+///
+/// The nodes are first walked through as [`eval_node_out`] walks them, computing none: each gets its place in the
+/// order that walk computes them in. Then a node starts once its inputs are in, the lowest place first. A node's result
+/// depends only on its inputs and settings, so it is the same in any order; so is what is freed, as a result is let go
+/// of once every node reading it is done. An error is the one the walk meets first: once one is met, only nodes the
+/// walk computes before it start.
+fn eval_roots(g: &Graph, roots: &[(u32, Option<&str>)], ctx: &Ctx, ext: &[Option<Val>], cache: &mut Cache) -> Result<Vec<NodeValue>, Error> {
+    let most = node_jobs(ctx, cache);
+    if most <= 1 {
+        return roots.iter().map(|(id, out)| eval_node_out(g, *id, *out, ctx, ext, cache)).collect();
+    }
+    let Plan { jobs, roots: picked, fail } = plan_nodes(g, roots, ctx, cache);
+    let (stop, error) = match fail {
+        Some((placed, e)) => ((placed, 0), Some(e)),
+        None => ((usize::MAX, 0), None),
+    };
+    let ready = jobs.iter().enumerate().filter(|(_, job)| job.waiting == 0).map(|(j, job)| std::cmp::Reverse((job.place, j))).collect();
+    for (_, key) in jobs.iter().flat_map(|job| &job.reads) {
+        *cache.held.entry(*key).or_insert(0) += 1;
+    }
+    let run = Mutex::new(Run { jobs, ready, running: 0, stop, error, cache });
+    let side = Side { g, ctx, ext, run: &run, most };
+    crate::context::in_pool(Some(ctx.ec), || rayon::scope(|s| side.start(s)));
+    let run = run.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    run.cache.held.clear();
+    if let Some(e) = run.error {
+        return Err(if ctx.ec.is_cancelled() { Error::Cancelled } else { e });
+    }
+    picked
+        .into_iter()
+        .map(|r| match r {
+            Root::Value(t) => Ok(t),
+            // (with no error, every node walked through ran)
+            Root::Job(j) => run.jobs.get(j).and_then(|job| job.result.clone()).ok_or(Error::Cancelled),
+        })
+        .collect()
+}
+
 /// A file of the machine's file system, for the package functions that read files by path (embedding bitmaps on
 /// [`Graph::publish`], live links, [`Graph::load_file`]). The web build has no file system: there every read fails
 /// with an error. Evaluation itself reads files only through [`crate::context::FileSource`].
@@ -2660,12 +2948,32 @@ fn start_node<'g>(g: &'g Graph, id: u32, out: Option<&str>, ctx: &Ctx<'g>, cache
 
 /// Computes a node whose inputs are all in, stores the result and frees the inputs nobody else waits for.
 fn finish_node(g: &Graph, p: Pending, ctx: &Ctx, ext: &[Option<Val>], cache: &mut Cache) -> Result<NodeValue, Error> {
+    let done = compute_pending(g, p, ctx, ext)?;
+    store_computed(g, done, ctx, cache)
+}
+
+/// A node computed: its result and what storing it needs ([`store_computed`]).
+struct NodeDone<'g> {
+    id: u32,
+    key: u32,
+    phash: Option<u64>,
+    node: std::borrow::Cow<'g, Node>,
+    sz: (usize, usize),
+    grey_ins: bool,
+    value: NodeValue,
+    /// the profiler's measure of the node, which takes in storing it
+    _measure: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// Computes a node whose inputs are all in, touching nothing evaluation keeps: nodes whose inputs are in can be
+/// computed side by side ([`eval_roots`]).
+fn compute_pending<'g>(g: &Graph, p: Pending<'g>, ctx: &Ctx, ext: &[Option<Val>]) -> Result<NodeDone<'g>, Error> {
     let Pending { id, key, out, phash, node, ins, .. } = p;
     let n: &Node = &node;
     let out = out.as_deref();
     // the node's own output size; inputs of another size are resampled to it
     let sz = node_size(n, &ins, ctx);
-    let _node = ctx.ec.profiler.as_ref().and_then(|p| p.node_variant(id, n, sz));
+    let measure = ctx.ec.profiler.as_ref().and_then(|p| p.node_variant(id, n, sz));
     // (a compiled graph: enlarging keeps the edge instead of wrapping, and an operation that reads its input at positions it
     // works out itself reads the input as it is)
     let compiled = g.meta.contains_key("compiled");
@@ -2740,6 +3048,13 @@ fn finish_node(g: &Graph, p: Pending, ctx: &Ctx, ext: &[Option<Val>], cache: &mu
     if ctx.ec.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    Ok(NodeDone { id, key, phash, node, sz, grey_ins, value: t, _measure: measure })
+}
+
+/// Stores a computed node's result, counts it done and frees the inputs nobody else waits for.
+fn store_computed(g: &Graph, done: NodeDone, ctx: &Ctx, cache: &mut Cache) -> Result<NodeValue, Error> {
+    let NodeDone { id, key, phash, node, sz, grey_ins, value: t, _measure } = done;
+    let n: &Node = &node;
     let _span = prof("node.store_and_free");
     if ctx.depth == 0
         && let Some(done) = &ctx.ec.nodes_done
@@ -2809,7 +3124,7 @@ fn release_node_inputs(g: &Graph, n: &Node, ctx: &Ctx<'_>, cache: &mut Cache) {
         let Some(c) = cache.left.get_mut(&k) else { continue };
         let last = *c == 1;
         *c = c.saturating_sub(1);
-        if *c == 0 && !cache.keep.contains(&k) {
+        if *c == 0 && !cache.keep.contains(&k) && !cache.held.get(&k).is_some_and(|h| *h > 0) {
             // (a result is only ever taken out of the cache here, when nothing waits for it: one that isn't there as its
             // last reader lets go of it was never computed)
             let never_computed = last && !cache.map.contains_key(&k);
@@ -3012,6 +3327,9 @@ struct Cache {
     /// results that outlive one evaluation (editor): a node whose settings and inputs did not change is not recomputed
     persist: Option<Arc<NodeCache>>,
     hashes: HashMap<u32, u64>,
+    /// reads [`eval_roots`] still has to make of each result: one is not let go of before (a node with several outputs
+    /// read counts its inputs down once per output, so `left` may run out early)
+    held: HashMap<u32, usize>,
 }
 
 impl Cache {
@@ -3027,6 +3345,7 @@ impl Cache {
             counter: counter.clone(),
             persist: None,
             hashes: HashMap::new(),
+            held: HashMap::new(),
         }
     }
 
@@ -3658,7 +3977,7 @@ fn run_sub(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, out: Optio
         slopes: ctx.slopes,
     };
     let mut cache = Cache::for_graph(&sub, &[out_id], false, &ctx.ec.live);
-    let t = eval_node(&sub, out_id, &c2, &ext, &mut cache)?;
+    let t = eval_roots(&sub, &[(out_id, None)], &c2, &ext, &mut cache)?.into_iter().next().ok_or(Error::MissingNode(0, out_id))?;
     cache.map.clear();
     t.into_host(id, ctx.ec)
 }
@@ -6174,5 +6493,179 @@ mod switch_tests {
         assert!(minus_zero.iter().all(|p| p[0] == 0x8000_0000), "{minus_zero:?}");
         let ramp = bg("pixel_processor fn=\"ramp\" ofmt=4");
         assert!(ramp.iter().any(|p| f32::from_bits(p[0]) < 0.0) && ramp.iter().any(|p| f32::from_bits(p[0]) > 1.0), "{ramp:?}");
+    }
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        /// How many nodes evaluations on this thread compute at once ([`eval_roots`]): one, as in the other unit tests
+        /// (some turn a way of computing on with a flag of the thread that computes), at most so many, or [`AS_BUILT`].
+        pub(super) static SIDE_BY_SIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    }
+
+    /// As many nodes at once as [`node_jobs`] gives.
+    pub(super) const AS_BUILT: usize = usize::MAX;
+
+    /// What an evaluation gave: every output as bits (or the error), the nodes the host's progress counted, the bytes
+    /// the evaluation still counted held at its end, and the most it held at once.
+    struct Gave {
+        out: Result<BTreeMap<String, Vec<[u32; 4]>>, String>,
+        done: usize,
+        left: usize,
+        peak: usize,
+    }
+
+    /// `text` evaluated at `size`, with at most `most` nodes at once.
+    fn run(text: &str, size: usize, most: usize) -> Gave {
+        let g = Graph::parse(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let done = Arc::new(AtomicUsize::new(0));
+        let ec = EvalContext { nodes_done: Some(done.clone()), ..EvalContext::default() };
+        SIDE_BY_SIDE.with(|s| s.set(most));
+        let out = g.evaluate_in(&ec, Some(size), &[]);
+        SIDE_BY_SIDE.with(|s| s.set(1));
+        let out = out.map(|outs| outs.into_iter().map(|(name, t)| (name, t.px.iter().map(|p| p.map(f32::to_bits)).collect())).collect());
+        let (left, peak) = ec.live.get();
+        Gave { out: out.map_err(|e| e.to_string()), done: done.load(Ordering::Relaxed), left, peak }
+    }
+
+    /// Side by side as many at once as built, and two or three at once (a node then starts as another is done).
+    const SIDES: [usize; 3] = [AS_BUILT, 2, 3];
+
+    const BRANCHES: &str = "size 64\nsubgraph sw\nmeta compiled \"1\"\nnode 1 color r=0.25 g=0.5 b=0.75 ofmt=6\nnode 2 fbm scale=3 seed=5\n\
+        node 3 levels_mid in=@2 ofmt=6\nnode 4 blend bg=@1 fg=@3 mode=21 alpha_mode=1 opacity=0 ofmt=6\noutput o 4\nend\n\
+        node 100 fbm scale=4 octaves=4 seed=2\nnode 101 gradient angle=0.1\nnode 104 voronoi scale=5 mode=2 seed=3\n\
+        node 105 threshold in=@104 threshold=0.2\nnode 106 flood_fill in=@105\nnode 107 normal in=@100 strength=3\n\
+        node 108 colorize in=@100 p0=0 r0=1 g0=0.2 b0=0.1 p1=1 r1=0.1 g1=0.4 b1=1\nnode 109 box_blur in=@108\n\
+        node 110 blend bg=@108 fg=@107 opacity=0.5\nnode 111 rgba_split in=@110\nnode 112 blend bg=@111.g fg=@101 opacity=0.25\n\
+        node 113 subgraph graph=\"sw\"\nnode 114 blend bg=@113 fg=@109 opacity=0.3\nnode 115 levels_mid in=@111.b\n\
+        output a 110\noutput b 112\noutput c 114\noutput d 106\noutput e 115\n";
+
+    #[test]
+    fn nodes_side_by_side_give_what_one_at_a_time_gives() {
+        let one = run(BRANCHES, 64, 1);
+        assert!(one.out.as_ref().is_ok_and(|outs| outs.len() == 5), "{:?}", one.out.as_ref().err());
+        for most in SIDES.repeat(3) {
+            let side = run(BRANCHES, 64, most);
+            assert!(side.out == one.out, "side by side ({most}) differs");
+            assert_eq!((side.done, side.left), (one.done, one.left), "side by side ({most})");
+        }
+    }
+
+    #[test]
+    fn a_result_is_let_go_of_once_its_last_reader_is_done() {
+        // a chain: one node at a time or side by side, a node's input is let go of as it is stored
+        let text = "size 64\nnode 1 fbm seed=3\nnode 2 levels_mid in=@1\nnode 3 invert in=@2\nnode 4 levels_mid in=@3\n\
+                    node 5 invert in=@4\nnode 6 levels_mid in=@5\nnode 7 invert in=@6\noutput o 7\n";
+        let one = run(text, 64, 1);
+        assert!(one.out.is_ok(), "{:?}", one.out.err());
+        for most in SIDES {
+            let side = run(text, 64, most);
+            assert!(side.out == one.out, "side by side ({most}) differs");
+            assert_eq!(side.peak, one.peak, "side by side ({most}) held more at once");
+        }
+    }
+
+    #[test]
+    fn a_node_read_through_several_outputs_has_its_inputs_while_it_needs_them() {
+        // node 8 runs once per output read, each time counting node 5 down: one at a time node 5 is let go of before the
+        // last of them, and computed again; side by side it is held till then
+        let text = "size 32\nnode 3 splatter count=6 scale=0.2 scale_var=0 rot_var=0\nnode 4 threshold in=@3 threshold=0.3\n\
+                    node 5 flood_fill in=@4\nnode 6 flood_fill_to_index in=@5\nnode 7 flood_fill_to_position in=@5\n\
+                    node 8 flood_fill_to_bbox_size in=@5\noutput idx 6\noutput pos 7\noutput posx 7.x\noutput bb 8\noutput bbw 8.width\n";
+        let one = run(text, 32, 1).out;
+        assert!(one.as_ref().is_ok_and(|outs| outs.len() == 5), "{:?}", one.as_ref().err());
+        // (two at a time: the outputs read last start once the others counted node 5 down)
+        for most in SIDES.repeat(3) {
+            assert!(run(text, 32, most).out == one, "side by side ({most}) differs");
+        }
+    }
+
+    /// Holds node `first` back until node `second` starts (for a while at most), noting whether it did.
+    struct Meet {
+        first: u32,
+        second: u32,
+        started: Mutex<bool>,
+        wake: std::sync::Condvar,
+        met: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::profile::Profiler for Meet {
+        fn enabled(&self) -> bool {
+            false
+        }
+
+        fn span(&self, _: &str) -> Box<dyn std::any::Any + Send> {
+            Box::new(())
+        }
+
+        fn node(&self, id: u32, _: &str, _: (usize, usize)) -> Option<Box<dyn std::any::Any + Send>> {
+            let started = || self.started.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if id == self.second {
+                *started() = true;
+                self.wake.notify_all();
+            }
+            if id == self.first {
+                let waited = self.wake.wait_timeout_while(started(), std::time::Duration::from_secs(20), |s| !*s);
+                let (held, _) = waited.unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.met.store(*held, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn nodes_whose_inputs_are_in_run_at_once() {
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        let g =
+            Graph::parse("size 16\nnode 1 fbm seed=1\nnode 2 fbm seed=2\nnode 3 blend bg=@1 fg=@2\noutput o 3\n").unwrap_or_else(|e| panic!("{e}"));
+        let meet = Arc::new(Meet { first: 1, second: 2, started: Mutex::new(false), wake: std::sync::Condvar::new(), met: Default::default() });
+        let ec = EvalContext { profiler: Some(meet.clone()), ..EvalContext::default() };
+        SIDE_BY_SIDE.with(|s| s.set(AS_BUILT));
+        let out = g.evaluate_in(&ec, Some(16), &[]);
+        SIDE_BY_SIDE.with(|s| s.set(1));
+        assert!(out.is_ok());
+        assert!(meet.met.load(Ordering::Relaxed), "node 2 started only once node 1 was done");
+    }
+
+    #[test]
+    fn nodes_side_by_side_meet_the_error_met_one_at_a_time() {
+        // a node failing to compute (an unknown function), one failing to be looked at (an unknown function binding a
+        // setting), in either order, behind nodes that compute
+        let bad = ["pixel_processor fn=\"missing\"", "pixel_processor fn=\"absent\"", "levels_mid in=@100 fn.level=\"nothing\""];
+        for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0), (2, 1)] {
+            let text = format!(
+                "size 16\nnode 100 fbm scale=4 seed=2\nnode 101 levels_mid in=@100\nnode 1 {}\nnode 2 {}\n\
+                 node 3 blend bg=@101 fg=@1\nnode 4 blend bg=@3 fg=@2\nnode 5 blend bg=@100 fg=@101\noutput o 4\noutput p 5\n",
+                bad[a], bad[b]
+            );
+            let one = run(&text, 16, 1);
+            assert!(one.out.is_err(), "{text}");
+            for most in SIDES.repeat(3) {
+                assert!(run(&text, 16, most).out == one.out, "{most}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_side_by_side_stop_where_the_walk_meets_an_error() {
+        // node 1 fails to be looked at once the walk computed nodes 100, 101 and 2, and node 5 is past it: side by side
+        // the same three are computed (nodes 3 and 4, met but without node 1, never are)
+        let text = "size 16\nnode 100 fbm scale=4 seed=2\nnode 101 levels_mid in=@100\nnode 2 fbm seed=7\n\
+                    node 1 levels_mid in=@100 fn.level=\"nothing\"\nnode 3 blend bg=@2 fg=@1\nnode 4 blend bg=@101 fg=@3\n\
+                    node 5 invert in=@2\noutput o 4\noutput p 5\n";
+        let one = run(text, 16, 1);
+        assert!(one.out.is_err(), "{text}");
+        assert_eq!(one.done, 3);
+        for most in SIDES.repeat(3) {
+            let side = run(text, 16, most);
+            assert!(side.out == one.out, "{most}: {:?}", side.out);
+            assert_eq!(side.done, one.done, "side by side ({most}) computed past the error");
+        }
     }
 }

@@ -28,7 +28,7 @@ const DISPATCHERS: &[Dispatcher] = &[
 ];
 
 /// What every kind goes through: evaluating a graph, and reading and writing images.
-const SHARED: &[&str] = &["eval_node", "evaluate_with_inputs", "parse", "encode", "decode"];
+const SHARED: &[&str] = &["eval_node", "eval_roots", "evaluate_with_inputs", "parse", "encode", "decode"];
 
 /// The code results come out of: what this file's module paths reach.
 const START: &str = "src/graph.rs";
