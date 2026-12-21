@@ -44,6 +44,8 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
         let kinds = match style {
             0 => r.below(14),
             1 => [6, 7, 7, 8, 9, 9, 10, 0, 11, 8, 6, 13][r.below(12)],
+            // what a function made only of float operations runs straight with
+            3 => [0, 1, 2, 3, 3, 4, 5, 12, 19, 20, 21, 22, 23, 24, 29, 30, 30, 31, 32, 33, 33, 34][r.below(22)],
             _ => r.below(30),
         };
         let line = match kinds {
@@ -94,14 +96,26 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
             },
             27 => format!("f_string v=\"t{}\"", r.below(2)),
             28 => "f_image_avg".to_string(),
+            30 => {
+                let op = ["f_min", "f_max", "f_pow", "f_mod", "f_div", "f_atan2", "f_atan2_approx", "f_step"][r.below(8)];
+                format!("{op} a=@{x} b=@{y}")
+            }
+            31 => format!("f_clamp a=@{x} b=@{y} c=@{z}"),
+            32 => format!("f_smoothstep a=@{x} b=@{y} c=@{z}"),
+            33 => {
+                let op = ["f_neg", "f_abs", "f_sqrt", "f_exp", "f_log", "f_sin", "f_cos", "f_floor", "f_fract", "f_round", "f_saturate", "f_sign"]
+                    [r.below(12)];
+                format!("{op} a=@{x}")
+            }
+            34 => format!("f_vec4 x=@{x} y=@{y} z=@{z}"),
             _ => format!("f_vec3 x=@{x} z=@{y}"),
         };
         lines.push(format!("node {at} {line}"));
         at += 1;
     }
-    // reach a good part of what was made, in sequence
+    // reach a good part of what was made, in sequence (which doesn't run straight)
     let mut last = at - 1;
-    for _ in 0..r.below(6) {
+    for _ in 0..if style == 3 { 0 } else { r.below(6) } {
         let x = 2 + r.below(at as usize - 2) as u32;
         lines.push(format!("node {at} f_sequence a=@{x} b=@{last}"));
         last = at;
@@ -126,9 +140,10 @@ fn sorted(s: &FnState) -> Vec<(String, Value)> {
     v
 }
 
-fn check(src: &str, lib: &BTreeMap<String, Graph>, images: &[(&str, &Tex)], ginputs: &BTreeMap<String, Value>) -> (bool, bool) {
+/// Whether `src` compiled, whether it ran, and how many pixels a row's run took through each operation together.
+fn check(src: &str, lib: &BTreeMap<String, Graph>, images: &[(&str, &Tex)], ginputs: &BTreeMap<String, Value>) -> (bool, bool, usize) {
     let g = Graph::parse_unchecked(&format!("meta kind \"function\"\n{src}")).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
-    let Ok(p) = Prog::compile(&g, lib) else { return (false, false) };
+    let Ok(p) = Prog::compile(&g, lib) else { return (false, false, 0) };
     let mut env = FnEnv::new([16.0, 32.0]);
     env.seed = 5;
     env.index = 3;
@@ -158,6 +173,30 @@ fn check(src: &str, lib: &BTreeMap<String, Graph>, images: &[(&str, &Tex)], ginp
         assert_eq!(sa.lcg_state, sb.lcg_state, "generator state differs\n{src}");
         assert_eq!(sorted(&sa), sorted(&sb), "variables differ\n{src}");
     }
+    // rows of pixels at a time: what each pixel gets one by one, and the frame left as those runs leave it (the first
+    // row runs the binding before it runs straight, the second crosses the pieces that go together; positions repeat)
+    let pos: Vec<[f64; 2]> = (0..150).map(|k| [f64::from((k * 37) % 101) / 100.0, if k % 50 < 25 { 0.75 } else { 0.25 }]).collect();
+    let (mut one, mut many) = (p.frame(), p.frame());
+    p.bind(&env, &mut one);
+    p.bind(&env, &mut many);
+    let (head, tail) = pos.split_at(3);
+    let mut wide = 0;
+    for part in [head, tail] {
+        let mut got = vec![None; part.len()];
+        wide += p.run_bound_many(&env, part, &mut many, |k, r| {
+            if let Some(g) = got.get_mut(k) {
+                assert!(g.is_none(), "pixel {k} given twice\n{src}");
+                *g = Some(r);
+            }
+        });
+        for (&q, got) in part.iter().zip(got) {
+            let want = p.run_bound(&env, q, &mut one);
+            let got = got.unwrap_or_else(|| panic!("no value at {q:?}\n{src}"));
+            assert!(same_result(&want, &got), "a row at {q:?}: one by one {want:?}, got {got:?}\n{src}");
+        }
+    }
+    let (want, got) = (p.run_bound(&env, [0.3, 0.6], &mut one), p.run_bound(&env, [0.3, 0.6], &mut many));
+    assert!(same_result(&want, &got), "after the rows: one by one {want:?}, got {got:?}\n{src}");
     // a new binding: nothing from the old environment may survive
     env.seed = 9;
     env.index = 4;
@@ -168,7 +207,7 @@ fn check(src: &str, lib: &BTreeMap<String, Graph>, images: &[(&str, &Tex)], ginp
         let got = p.run_bound(&env, pos, &mut frame);
         assert!(same_result(&want, &got), "after rebinding at {pos:?}: reference {want:?}, got {got:?}\n{src}");
     }
-    (true, any_ok)
+    (true, any_ok, wide)
 }
 
 #[test]
@@ -179,7 +218,7 @@ fn random_functions_match_the_reference() {
     ginputs.insert("g1".to_string(), Value::int(3));
     ginputs.insert("g0".to_string(), Value::vec(3, [1.0, 2.0, 3.0, 0.0]));
     let mut r = Rng(0x9E3779B97F4A7C15);
-    let (mut compiled, mut ran) = (0, 0);
+    let (mut compiled, mut ran, mut wide) = (0, 0, 0);
     let rounds = std::env::var("TC_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6000);
     for round in 0..rounds {
         let n = 3 + r.below(if round % 10 == 0 { 45 } else { 18 });
@@ -191,13 +230,39 @@ fn random_functions_match_the_reference() {
                 .unwrap_or_else(|e| panic!("{e:?}")),
         );
         let src = random_function(&mut r, n, round % 3, Some("callee"));
-        let (c, k) = check(&src, &lib, &images, &ginputs);
+        let (c, k, d) = check(&src, &lib, &images, &ginputs);
         compiled += c as usize;
         ran += k as usize;
+        wide += usize::from(d > 0);
     }
     // a generator that only makes broken functions would prove nothing
-    eprintln!("{rounds} functions: {compiled} compiled, {ran} ran");
+    eprintln!("{rounds} functions: {compiled} compiled, {ran} ran, {wide} ran rows together");
     assert!(compiled > rounds / 2 && ran > rounds / 4, "compiled {compiled}, ran {ran}");
+}
+
+/// Functions made of float operations alone, which run straight: rows of their pixels go through each operation together,
+/// and must give what each pixel gets one by one.
+#[test]
+fn rows_of_straight_functions_match_one_by_one() {
+    let tex = Tex::from_fn(4, 4, |u, v| [u, v, u * v, 1.0]);
+    let images: Vec<(&str, &Tex)> = vec![("in", &tex)];
+    let mut ginputs = BTreeMap::new();
+    ginputs.insert("g1".to_string(), Value::float(3.0));
+    ginputs.insert("g0".to_string(), Value::vec(3, [1.0, 2.0, 3.0, 0.0]));
+    let mut r = Rng(0x2545F4914F6CDD1D);
+    let (mut ran, mut wide) = (0, 0);
+    let rounds = std::env::var("TC_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    for round in 0..rounds {
+        let n = 3 + r.below(if round % 10 == 0 { 60 } else { 20 });
+        // every other one computes in single precision, as compiled graphs do
+        let meta = if round % 2 == 1 { "meta float32 \"1\"\n" } else { "" };
+        let src = format!("{meta}{}", random_function(&mut r, n, 3, None));
+        let (_, k, d) = check(&src, &BTreeMap::new(), &images, &ginputs);
+        ran += k as usize;
+        wide += usize::from(d > 0);
+    }
+    eprintln!("{rounds} straight functions: {ran} ran, {wide} ran rows together");
+    assert!(wide > rounds / 6, "ran {ran}, rows together {wide}");
 }
 
 /// A sum of terms where each term sets variables from the sum before it, reading that sum twice: each node runs once.

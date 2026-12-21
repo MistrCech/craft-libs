@@ -108,6 +108,32 @@ enum FOp {
     },
 }
 
+impl FOp {
+    /// The slots the operation reads, and the first of those it writes and how many.
+    fn slots(&self) -> (Vec<u32>, u32, u32) {
+        let lanes = |s: Src, n: u8| (0..u32::from(n)).map(move |k| if s.one { s.at } else { s.at + k });
+        match *self {
+            FOp::Add { d, a, b }
+            | FOp::Sub { d, a, b }
+            | FOp::Mul { d, a, b }
+            | FOp::DivLarge { d, a, b }
+            | FOp::Min { d, a, b }
+            | FOp::Max { d, a, b } => (vec![a, b], d, 1),
+            FOp::Bin { d, a, b, n, .. } => (lanes(a, n).chain(lanes(b, n)).collect(), d, n.into()),
+            FOp::Un { d, a, n, .. } => ((a..a + u32::from(n)).collect(), d, n.into()),
+            FOp::Lerp { d, a, b, t: c, n } | FOp::Clamp { d, a, lo: b, hi: c, n } | FOp::Smooth { d, e0: a, e1: b, x: c, n } => {
+                (lanes(a, n).chain(lanes(b, n)).chain(lanes(c, n)).collect(), d, n.into())
+            }
+            FOp::Gather { d, from, n } => (from.into_iter().take(n.into()).collect(), d, n.into()),
+            FOp::Sample { d, at, grey, .. } => (vec![at, at + 1], d, if grey { 1 } else { 4 }),
+            FOp::Pos { d } => (Vec::new(), d, 2),
+        }
+    }
+}
+
+/// How many pixels [`Flat::run_many`] takes through each operation together.
+const WIDE: usize = 64;
+
 /// A program made straight for one binding of one frame.
 pub(super) struct Flat {
     ops: Vec<FOp>,
@@ -116,6 +142,144 @@ pub(super) struct Flat {
     out: u32,
     out_lanes: u8,
     single: bool,
+    /// the slots for [`WIDE`] pixels, slot by slot, made by the first [`Flat::run_many`]; empty when they can't be
+    /// ([`Flat::widens`])
+    wide: Option<Vec<f64>>,
+}
+
+/// Slot `i` of the wide slots at every pixel.
+#[inline(always)]
+fn row(s: &[f64], i: u32) -> [f64; WIDE] {
+    let at = i as usize * WIDE;
+    s.get(at..at + WIDE).and_then(|r| r.try_into().ok()).unwrap_or([0.0; WIDE])
+}
+
+/// Slot `i` of the wide slots at the first `m` pixels set to `r`'s, as [`Flat::run`] puts them.
+#[inline(always)]
+fn put_row(s: &mut [f64], i: u32, r: &[f64; WIDE], m: usize, single: bool) {
+    let at = i as usize * WIDE;
+    if let Some(d) = s.get_mut(at..at + m) {
+        for (o, &x) in d.iter_mut().zip(r) {
+            *o = if single { f64::from(x as f32) } else { x };
+        }
+    }
+}
+
+/// Lane `k` of an operand among the wide slots, at every pixel.
+#[inline(always)]
+fn lane_row(s: &[f64], a: Src, k: u32) -> [f64; WIDE] {
+    row(s, if a.one { a.at } else { a.at + k })
+}
+
+/// `f` of `x` at the first `m` pixels.
+#[inline(always)]
+fn map1(m: usize, x: &[f64; WIDE], f: impl Fn(f64) -> f64) -> [f64; WIDE] {
+    let mut r = [0.0; WIDE];
+    for (o, &x) in r.iter_mut().zip(x).take(m) {
+        *o = f(x);
+    }
+    r
+}
+
+/// `f` of `x` and `y` at the first `m` pixels.
+#[inline(always)]
+fn map2(m: usize, x: &[f64; WIDE], y: &[f64; WIDE], f: impl Fn(f64, f64) -> f64) -> [f64; WIDE] {
+    let mut r = [0.0; WIDE];
+    for ((o, &x), &y) in r.iter_mut().zip(x).zip(y).take(m) {
+        *o = f(x, y);
+    }
+    r
+}
+
+/// `f` of `x`, `y` and `z` at the first `m` pixels.
+#[inline(always)]
+fn map3(m: usize, x: &[f64; WIDE], y: &[f64; WIDE], z: &[f64; WIDE], f: impl Fn(f64, f64, f64) -> f64) -> [f64; WIDE] {
+    let mut r = [0.0; WIDE];
+    for (((o, &x), &y), &z) in r.iter_mut().zip(x).zip(y).zip(z).take(m) {
+        *o = f(x, y, z);
+    }
+    r
+}
+
+/// One operation of [`Flat::run`] at each of the pixels `pos` together, among the wide slots `s`.
+fn wide_op(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv, single: bool) {
+    let m = pos.len();
+    match *op {
+        FOp::Add { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p + q)), m, single),
+        FOp::Sub { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p - q)), m, single),
+        FOp::Mul { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p * q)), m, single),
+        FOp::DivLarge { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(div_large(p, q))), m, single),
+        FOp::Min { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p.min(q))), m, single),
+        FOp::Max { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p.max(q))), m, single),
+        FOp::Bin { op, d, a, b, n } => {
+            for k in 0..u32::from(n) {
+                let r = map2(m, &lane_row(s, a, k), &lane_row(s, b, k), |p, q| clean(bin_lane(op, p, q)));
+                put_row(s, d + k, &r, m, single);
+            }
+        }
+        FOp::Un { op, d, a, n } => {
+            for k in 0..u32::from(n) {
+                let r = map1(m, &row(s, a + k), |x| clean(un_lane(op, x)));
+                put_row(s, d + k, &r, m, single);
+            }
+        }
+        FOp::Lerp { d, a, b, t, n } => {
+            for k in 0..u32::from(n) {
+                let r = map3(m, &lane_row(s, a, k), &lane_row(s, b, k), &lane_row(s, t, k), |p, q, t| clean(p + (q - p) * t));
+                put_row(s, d + k, &r, m, single);
+            }
+        }
+        FOp::Clamp { d, a, lo, hi, n } => {
+            for k in 0..u32::from(n) {
+                let r = map3(m, &lane_row(s, a, k), &lane_row(s, lo, k), &lane_row(s, hi, k), |x, l, h| clean(x.max(l.min(h)).min(l.max(h))));
+                put_row(s, d + k, &r, m, single);
+            }
+        }
+        FOp::Smooth { d, e0, e1, x, n } => {
+            for k in 0..u32::from(n) {
+                let r = map3(m, &lane_row(s, e0, k), &lane_row(s, e1, k), &lane_row(s, x, k), |lo, hi, v| {
+                    let t = if (hi - lo).abs() < 1e-12 { if v < lo { 0.0 } else { 1.0 } } else { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) };
+                    t * t * (3.0 - 2.0 * t)
+                });
+                put_row(s, d + k, &r, m, single);
+            }
+        }
+        FOp::Gather { d, from, n } => {
+            for (k, i) in (0..).zip(from).take(n.into()) {
+                let r = row(s, i);
+                put_row(s, d + k, &r, m, single);
+            }
+        }
+        FOp::Sample { d, at, image, filter, grey } => {
+            let (us, vs) = (row(s, at), row(s, at + 1));
+            let mut out = [[0.0; WIDE]; 4];
+            for (k, (&u, &v)) in us.iter().zip(&vs).take(m).enumerate() {
+                let (u, v) = (u as f32, v as f32);
+                let px = match (env.images.get(image as usize), filter) {
+                    (None, _) => [0.0; 4],
+                    (Some((_, t)), Some(f)) => sample_filtered(*t, u, v, f),
+                    (Some((_, t)), None) => t.sample(u, v),
+                };
+                let px = if grey { [lum(px), 0.0, 0.0, 0.0] } else { px };
+                for (o, x) in out.iter_mut().zip(px) {
+                    if let Some(o) = o.get_mut(k) {
+                        *o = f64::from(x);
+                    }
+                }
+            }
+            for (k, r) in (0..).zip(&out).take(if grey { 1 } else { 4 }) {
+                put_row(s, d + k, r, m, single);
+            }
+        }
+        FOp::Pos { d } => {
+            let (mut x, mut y) = ([0.0; WIDE], [0.0; WIDE]);
+            for ((x, y), p) in x.iter_mut().zip(y.iter_mut()).zip(pos) {
+                (*x, *y) = (p[0], p[1]);
+            }
+            put_row(s, d, &x, m, single);
+            put_row(s, d + 1, &y, m, single);
+        }
+    }
 }
 
 /// One lane of [`super::unary`] on a float, before `clean`.
@@ -307,7 +471,7 @@ pub(super) fn build(p: &Prog, c: &Code, shape: &FlatShape, env: &FnEnv, values: 
         ops.push(op);
     }
     let (out, out_lanes) = regs.reg(c.out)?;
-    Some(Flat { ops, slots, out, out_lanes, single: p.single })
+    Some(Flat { ops, slots, out, out_lanes, single: p.single, wide: None })
 }
 
 /// A binary operation into `d` of `n` lanes: the scalar ones of their own, the rest lane by lane.
@@ -499,6 +663,72 @@ impl Flat {
         }
         Value::Num(Num { lanes: self.out_lanes, int: false, v })
     }
+
+    /// Whether pixels can go through each operation together: every slot there, and every slot an operation reads one
+    /// that holds for the binding (no operation writes it) or that an earlier operation wrote, never one it writes itself.
+    /// Each pixel's operations then read what they read in a run of its own.
+    fn widens(&self) -> bool {
+        let n = self.slots.len();
+        let mut written = vec![false; n];
+        for op in &self.ops {
+            let (_, d, k) = op.slots();
+            for i in d..d + k {
+                match written.get_mut(i as usize) {
+                    Some(w) => *w = true,
+                    None => return false,
+                }
+            }
+        }
+        let mut done = vec![false; n];
+        for op in &self.ops {
+            let (reads, d, k) = op.slots();
+            let ok = |i: &u32| (*i as usize) < n && !(d..d + k).contains(i) && (!get_flag(&written, *i) || get_flag(&done, *i));
+            if !reads.iter().all(ok) {
+                return false;
+            }
+            for i in d..d + k {
+                if let Some(f) = done.get_mut(i as usize) {
+                    *f = true;
+                }
+            }
+        }
+        n > 0 && (self.out..self.out + u32::from(self.out_lanes)).all(|i| (i as usize) < n)
+    }
+
+    /// [`Flat::run`] at each of `pos`, giving `each(k, value)` for the `k`-th in turn: [`WIDE`] pixels through each
+    /// operation together where [`Flat::widens`], else one by one. Every pixel's operations are those of a run of its own,
+    /// so the values are the same. Whether they went together.
+    pub(super) fn run_many(&mut self, env: &FnEnv, pos: &[[f64; 2]], mut each: impl FnMut(usize, Value)) -> bool {
+        if self.wide.is_none() {
+            let wide = if self.widens() { self.slots.iter().flat_map(|&x| [x; WIDE]).collect() } else { Vec::new() };
+            self.wide = Some(wide);
+        }
+        let (ops, single, out, lanes) = (&self.ops, self.single, self.out, self.out_lanes);
+        let Some(s) = self.wide.as_mut().filter(|s| !s.is_empty()) else {
+            for (k, &p) in pos.iter().enumerate() {
+                each(k, self.run(env, p));
+            }
+            return false;
+        };
+        for (first, chunk) in (0..).step_by(WIDE).zip(pos.chunks(WIDE)) {
+            for op in ops {
+                wide_op(op, s, chunk, env, single);
+            }
+            for k in 0..chunk.len() {
+                let mut v = [0.0; 4];
+                for (l, o) in (0..).zip(v.iter_mut()).take(lanes.into()) {
+                    *o = s.get((out + l) as usize * WIDE + k).copied().unwrap_or(0.0);
+                }
+                each(first + k, Value::Num(Num { lanes, int: false, v }));
+            }
+        }
+        true
+    }
+}
+
+/// Flag `i`, false past the end.
+fn get_flag(f: &[bool], i: u32) -> bool {
+    f.get(i as usize).copied().unwrap_or(false)
 }
 
 #[cfg(test)]

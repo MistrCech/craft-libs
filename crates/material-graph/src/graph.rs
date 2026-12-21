@@ -3494,11 +3494,17 @@ fn run_function(
             Err(reason) => return Err(Error::BadParam(id, reason)),
         }
     }
-    // each worker keeps its registers, so what doesn't change from pixel to pixel is computed once
+    // each worker keeps its registers, so what doesn't change from pixel to pixel is computed once; it runs a row's
+    // pixels together (and keeps their positions)
     let new_frame = || {
         let mut f = prog.frame();
         prog.bind(&env, &mut f);
-        f
+        (f, Vec::new())
+    };
+    let run_row = |(frame, pos): &mut (_, Vec<[f64; 2]>), v: f32, us: &[f32], each: &mut dyn FnMut(usize, Result<Value, String>)| {
+        pos.clear();
+        pos.extend(us.iter().map(|&u| [u as f64, v as f64]));
+        prog.run_bound_many(&env, pos, frame, each);
     };
     // one number at every pixel: grey. The first pixel tells; a pixel that gives anything else (a function whose result
     // type changes from pixel to pixel) sends it back to RGBA
@@ -3510,18 +3516,25 @@ fn run_function(
         && one(&first)
     {
         let other = std::sync::atomic::AtomicBool::new(false);
-        let g = crate::tex::grey_from_fn_with(
+        let g = crate::tex::grey_from_rows_with(
             w,
             h,
             new_frame,
-            |frame, u, v| match prog.run_bound(&env, [u as f64, v as f64], frame) {
-                Ok(r) => {
-                    if !one(&r) {
-                        other.store(true, std::sync::atomic::Ordering::Relaxed);
+            |state, v, us, row| {
+                run_row(state, v, us, &mut |k, r| {
+                    let x = match r {
+                        Ok(r) => {
+                            if !one(&r) {
+                                other.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            to_px(&r)[0]
+                        }
+                        Err(_) => 0.0,
+                    };
+                    if let Some(p) = row.get_mut(k) {
+                        *p = x;
                     }
-                    to_px(&r)[0]
-                }
-                Err(_) => 0.0,
+                })
             },
             steps,
         );
@@ -3532,9 +3545,15 @@ fn run_function(
             });
         }
     }
-    Ok(Computed::Rgba(Tex::from_fn_with(w, h, new_frame, |frame, u, v| match prog.run_bound(&env, [u as f64, v as f64], frame) {
-        Ok(r) => to_px(&r),
-        Err(_) => [0.0, 0.0, 0.0, 1.0],
+    Ok(Computed::Rgba(Tex::from_rows_with(w, h, new_frame, |state, v, us, row| {
+        run_row(state, v, us, &mut |k, r| {
+            if let Some(p) = row.get_mut(k) {
+                *p = match r {
+                    Ok(r) => to_px(&r),
+                    Err(_) => [0.0, 0.0, 0.0, 1.0],
+                };
+            }
+        })
     })))
 }
 

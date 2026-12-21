@@ -209,6 +209,25 @@ impl Prog {
         r
     }
 
+    /// [`Prog::run_bound`] at each of `pos` in turn, giving `each(k, result)` for the `k`-th, and leaving the frame as those
+    /// runs leave it. Once the frame runs the binding straight, the rest go through [`super::flat::Flat::run_many`]. How
+    /// many of them went through each operation together.
+    pub fn run_bound_many(&self, env: &FnEnv, pos: &[[f64; 2]], fr: &mut Frame, mut each: impl FnMut(usize, Result<Value, String>)) -> usize {
+        let mut rest = pos;
+        while let Some((&p, tail)) = rest.split_first()
+            && !matches!(fr.flat, FlatState::Ready(_))
+        {
+            each(pos.len() - rest.len(), self.run_bound(env, p, fr));
+            rest = tail;
+        }
+        let (Some(&last), FlatState::Ready(flat)) = (rest.last(), &mut fr.flat) else { return 0 };
+        let first = pos.len() - rest.len();
+        let wide = flat.run_many(env, rest, |k, v| each(first + k, Ok(v)));
+        fr.clock += CLOCK_STEP * (rest.len() as u64 - 1);
+        fr.new_run(last);
+        if wide { rest.len() } else { 0 }
+    }
+
     /// Run the function with variables and random sequence carried in `state` (read before, updated after).
     pub fn run_in(&self, env: &FnEnv, pos: [f64; 2], state: &mut FnState) -> Result<Value, String> {
         let mut f = self.frame();

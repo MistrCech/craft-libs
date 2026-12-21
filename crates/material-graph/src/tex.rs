@@ -227,6 +227,32 @@ impl<P: Pixel> Image<P> {
         Image::from_pixels(w, h, init, |state, _, u, v| f(state, u, v).each(san))
     }
 
+    /// As [`Image::from_fn_with`], `f` filling a row at a time: given the state, the row's v, every column's u and the row,
+    /// it puts in each pixel what [`Image::from_fn_with`]'s `f` gives there. The same pieces, states and values.
+    pub fn from_rows_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, &[f32], &mut [P]) + Sync>(w: usize, h: usize, init: I, f: F) -> Image<P> {
+        let w = w.max(1);
+        let h = h.max(1);
+        let mut px = vec![P::NONE; w * h];
+        // the pieces, states, cancel checks and centres of `from_pixels`
+        let rows_per = h.div_ceil(crate::par::helpers() + 1);
+        let cancel = &crate::context::current_cancel();
+        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
+        crate::par::for_each_run_mut(&mut px, rows_per * w, |first, chunk| {
+            let mut state = init();
+            for (r, row) in chunk.chunks_mut(w).enumerate() {
+                if crate::context::is_set(cancel) {
+                    return;
+                }
+                let v = ((first / w + r) as f32 + 0.5) / h as f32;
+                f(&mut state, v, &us, row);
+                for p in row.iter_mut() {
+                    *p = p.each(san);
+                }
+            }
+        });
+        Image { w, h, px }
+    }
+
     /// As [`Image::from_fn`], with each pixel's index (counted row by row) too.
     pub(crate) fn from_fn_at<F: Fn(usize, f32, f32) -> P + Sync>(w: usize, h: usize, f: F) -> Image<P> {
         Image::from_pixels(w, h, || (), |_, i, u, v| f(i, u, v).each(san))
@@ -962,6 +988,49 @@ pub(crate) fn grey_from_fn_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, f32) 
         }
     }
     GreyOut::F(Grey::from_fn_with(w, h, init, f), 1.0)
+}
+
+/// [`grey_from_fn_with`] with `f` filling a row at a time, as in [`Image::from_rows_with`]: the same pieces, states and
+/// values.
+pub(crate) fn grey_from_rows_with<S, I: Fn() -> S + Sync, F: Fn(&mut S, f32, &[f32], &mut [f32]) + Sync>(
+    w: usize,
+    h: usize,
+    init: I,
+    f: F,
+    steps: Option<&Steps>,
+) -> GreyOut {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let (w, h) = (w.max(1), h.max(1));
+    if let Some(st) = steps {
+        let off = AtomicBool::new(false);
+        let mut px = vec![0u16; w * h];
+        let rows_per = h.div_ceil(crate::par::helpers() + 1);
+        let cancel = &crate::context::current_cancel();
+        let us: Vec<f32> = (0..w).map(|x| (x as f32 + 0.5) / w as f32).collect();
+        crate::par::for_each_run_mut(&mut px, rows_per * w, |first, chunk| {
+            let (mut state, mut vals) = (init(), vec![0.0f32; w]);
+            for (r, row) in chunk.chunks_mut(w).enumerate() {
+                if crate::context::is_set(cancel) || off.load(Relaxed) {
+                    return;
+                }
+                let v = ((first / w + r) as f32 + 0.5) / h as f32;
+                f(&mut state, v, &us, &mut vals);
+                for (p, &x) in row.iter_mut().zip(&vals) {
+                    match st.step(san(x)) {
+                        Some(q) => *p = q,
+                        None => {
+                            off.store(true, Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        if !off.load(Relaxed) {
+            return GreyOut::Q(Grey16 { w, h, px, div: st.div, alpha: 1.0 });
+        }
+    }
+    GreyOut::F(Grey::from_rows_with(w, h, init, f), 1.0)
 }
 
 /// [`Image::from_fn_at`] for a grey image of alpha 1, held in `steps` when every value is one (else as floats): the same
