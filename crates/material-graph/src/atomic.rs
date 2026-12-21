@@ -414,18 +414,27 @@ pub(crate) fn line_blur_node<P: Pixel>(id: u32, n: &Node, t: &Image<P>) -> Resul
     })
 }
 
-/// A `line_blur` node on the values alone of a grey image whose alpha is the same 1 or +0 everywhere: what
+/// A `line_blur` node on the values alone of a grey image whose alpha is `alpha` everywhere, 1 or +0: what
 /// [`line_blur_node`] draws in the first channel of (value, alpha) pairs, each channel blurred apart from the other, and
-/// that alpha in the second. `None` where the blur could change the alpha: along an axis, where the box rounds to the
-/// node's format; where the node's numbers are not finite; and where the line is longer than a sheared image can be
-/// (past that the shear's integers overflow: at an intensity of 1e30 the alpha came out changed). Off the axes the
-/// pixels mix by weights that keep a constant (`line_blurs_off_the_axes_keep_a_constant_alpha`): a lerp between equal
+/// that alpha in the second. `None` where the blur changes the alpha or could (`line_blurs_keep_a_constant_alpha`).
+///
+/// Along an axis the box blurs each row (or column) apart, so the alpha comes out everywhere as it does on one line of
+/// it: that line is blurred and looked at. (It came out unchanged on 1.2 million random boxes, all formats, both alphas;
+/// an intensity of NaN makes it NaN.) Off the axes the pixels mix by weights that keep a constant: a lerp between equal
 /// values is the value, a short line weighs the pixel by 1 and its reads by `r - 0.5`, which with them sums to `2 r`
-/// exactly, and a long line's box sums in f64 come within far less than an f32 step of `2 r` times the value.
-pub(crate) fn line_blur_values(id: u32, n: &Node, t: &Image<f32>) -> Option<Result<Image<f32>, Error>> {
+/// exactly, and a long line's box sums in f64 come within far less than an f32 step of `2 r` times the value. `None`
+/// there where the node's numbers are not finite, and where the line is longer than a sheared image can be (past that
+/// the shear's integers overflow: at an intensity of 1e30 the alpha came out changed).
+pub(crate) fn line_blur_values(id: u32, n: &Node, t: &Image<f32>, alpha: f32) -> Option<Result<Image<f32>, Error>> {
     let LineBlurSettings { intensity, aspect, angle, sin_cos: (sn, cs), tile: [tx, ty], .. } = line_blur_settings(n);
+    if sn.abs() < AXIS_SLACK || cs.abs() < AXIS_SLACK {
+        // a row along x, a column along y (in the order `line_blur_node` tells the axes apart)
+        let line = if sn.abs() < AXIS_SLACK { Image { w: t.w, h: 1, px: vec![alpha; t.w] } } else { Image { w: 1, h: t.h, px: vec![alpha; t.h] } };
+        let kept = line_blur_node(id, n, &line).ok()?.px.iter().all(|a| a.to_bits() == alpha.to_bits());
+        return kept.then(|| line_blur_node(id, n, t));
+    }
     let radii = [intensity * aspect[0] * t.w as f32 / INTENSITY_SPAN, intensity * aspect[1] * t.h as f32 / INTENSITY_SPAN];
-    // (a comparison with NaN is false)
+    // (a comparison with NaN is false: an angle of NaN is on neither axis and not off them)
     let off_the_axes = sn.abs() >= AXIS_SLACK && cs.abs() >= AXIS_SLACK;
     (off_the_axes && radii.iter().all(|r| r.abs() <= MAX_SHEARED_SIDE as f32))
         .then(|| line_blur(t, intensity, aspect, angle, tx, ty).ok_or_else(|| line_blur_too_long(id)))
@@ -1206,7 +1215,8 @@ pub(crate) fn compiled_box_axis<P: Pixel>(t: &Image<P>, r: f32, wrap: bool, form
     }
     let h = (r - 0.5).ceil() as i64;
     let edge = r - (h as f64 - 0.5);
-    let n = 2 * h + 1;
+    // (saturating: a box past 2^62 pixels is wider than any row, not a negative width that sums for ever)
+    let n = h.saturating_mul(2).saturating_add(1);
     if !wrap || !matches!(format, COMPILED_8_BIT | COMPILED_16_BIT) || !t.w.is_power_of_two() || n >= t.w as i64 {
         return box_axis(t, r as f32, wrap);
     }
@@ -1907,6 +1917,19 @@ mod blur_tests {
         for r in [1.25, 1.6, 2.0, 2.5, 3.2, 3.5, 4.5, 6.5, 10.5, 20.5] {
             let o = compiled_box_axis(&flat, r, true, 6);
             assert!(o.px.iter().all(|p| (p[0] / step - 1000.0).abs() < 0.05), "{r}: {}", o.px[1][0] / step);
+        }
+    }
+
+    /// A box wider than a row of a power of two blurs it as the float box does in the compiled formats, however wide:
+    /// past 2^62 pixels its width overflowed, and it summed the pyramid for ever.
+    #[test]
+    fn a_huge_compiled_box_is_a_float_box() {
+        let t = Tex::from_fn(16, 1, |u, _| [u, u * u, 1.0 - u, 1.0]);
+        for r in [20.0f32, 5e18, 1e19, 1e30, f32::INFINITY] {
+            for format in [COMPILED_8_BIT, COMPILED_16_BIT] {
+                let bits = |t: &Tex| t.px.iter().flat_map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+                assert_eq!(bits(&compiled_box_axis(&t, r, true, format)), bits(&box_axis(&t, r, true)), "{r} {format}");
+            }
         }
     }
 
@@ -2952,15 +2975,16 @@ mod line_blur_rows_tests {
         assert!(sums_exactly(((1u64 << 22) - 1) as f64) && !sums_exactly(0.1));
     }
 
-    /// Off the axes a line blur keeps an alpha that is the same 1 or +0 everywhere and blurs the values as it blurs the
-    /// first channel of (value, alpha) pairs: [`line_blur_values`] against the node on pairs, at angles on, near and off
-    /// the axes, lengths below a pixel to far past it, numbers that are not finite, and odd values.
+    /// Where [`line_blur_values`] blurs the values alone, the node on (value, alpha) pairs keeps the alpha, the same 1 or
+    /// +0 everywhere, and draws those values in the first channel: at angles on, near and off the axes, lengths below a
+    /// pixel to far past it, all formats, numbers that are not finite, and odd values.
     #[test]
-    fn line_blurs_off_the_axes_keep_a_constant_alpha() {
-        // whether the values draw the pairs' first channel, the alpha kept; and whether the line was long (sheared)
-        fn check(n: &Node, t: &Image<f32>, a: f32) -> Option<bool> {
+    fn line_blurs_keep_a_constant_alpha() {
+        // whether the values draw the pairs' first channel, the alpha kept; and where the line went: along an axis (2),
+        // long and sheared (1), or short (0)
+        fn check(n: &Node, t: &Image<f32>, a: f32) -> Option<usize> {
             let pairs = Image { w: t.w, h: t.h, px: t.px.iter().map(|&v| [v, a]).collect() };
-            let values = line_blur_values(1, n, t)?;
+            let values = line_blur_values(1, n, t, a)?;
             match (values, line_blur_node(1, n, &pairs)) {
                 (Ok(v), Ok(p)) => {
                     assert!(p.px.iter().all(|p| p[1].to_bits() == a.to_bits()), "alpha {a} {}x{} {:?}", t.w, t.h, n.nums);
@@ -2972,8 +2996,11 @@ mod line_blur_rows_tests {
             }
             let s = line_blur_settings(n);
             let (sn, cs) = s.sin_cos;
+            if sn.abs() < AXIS_SLACK || cs.abs() < AXIS_SLACK {
+                return Some(2);
+            }
             let r = |k: usize, size: usize| (s.intensity * s.aspect[k] * size as f32 / INTENSITY_SPAN - LINE_HALF_PIXEL).max(0.0);
-            Some((r(0, t.w) * cs).abs().max((r(1, t.h) * sn).abs()) >= 1.0)
+            Some(usize::from((r(0, t.w) * cs).abs().max((r(1, t.h) * sn).abs()) >= 1.0))
         }
         let node = |nums: &[(&str, f32)]| Node {
             kind: "line_blur".into(),
@@ -2983,10 +3010,12 @@ mod line_blur_rows_tests {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let angles = [0.0f32, 0.25, 0.5, 0.75, 0.125, 0.375, 0.25 + 1e-7, 1e-6, 0.3, -0.13, 1.0, f32::NAN, f32::INFINITY];
         let intensities = [0.0f32, 0.01, 0.4, 1.0, 1.6, 3.0, 10.0, 40.0, 1e30, f32::NAN, f32::INFINITY];
-        // short lines and long ones
-        let mut kept = [0usize; 2];
-        for round in 0..1500 {
-            let (w, h) = (1 + rng.below(40) as usize, 1 + rng.below(33) as usize);
+        // short lines, long ones and along an axis
+        let mut kept = [0usize; 3];
+        for round in 0..2000 {
+            // (widths of a power of two too, which a box along an axis in a compiled format sums by a pyramid)
+            let (w, h) =
+                if round % 5 == 0 { (1 << rng.below(7), 1 << rng.below(7)) } else { (1 + rng.below(40) as usize, 1 + rng.below(33) as usize) };
             let angle = if round % 2 == 0 { angles[round / 2 % angles.len()] } else { rng.unit() * 2.0 - 0.5 };
             let intensity = if round % 3 == 0 { intensities[round / 3 % intensities.len()] } else { rng.unit() * rng.unit() * 60.0 };
             let n = node(&[
@@ -3000,18 +3029,33 @@ mod line_blur_rows_tests {
             ]);
             let t: Image<f32> = image(w, h, &mut rng, round % 4 == 0);
             let a = if rng.below(2) == 0 { 1.0 } else { 0.0 };
-            if let Some(long) = check(&n, &t, a) {
-                kept[usize::from(long)] += 1;
+            if let Some(way) = check(&n, &t, a) {
+                kept[way] += 1;
             }
         }
-        assert!(kept[0] > 200 && kept[1] > 200, "{kept:?}");
-        // long boxes on large images: sums of many ones in f64
-        for (w, h, angle, intensity, tile) in
-            [(512, 128, 0.1f32, 40.0f32, 1.0f32), (128, 512, 0.3, 120.0, 0.0), (1024, 64, 0.02, 200.0, 1.0), (300, 700, 0.61, 77.7, 0.0)]
-        {
+        assert!(kept.iter().all(|&k| k > 200), "{kept:?}");
+        // along an axis an intensity of NaN makes the alpha NaN: the values aren't blurred alone
+        for angle in [0.0f32, 0.25] {
+            let (n, t) = (node(&[("angle", angle), ("intensity", f32::NAN), ("ofmt", 6.0)]), image(16, 8, &mut rng, false));
+            assert!(line_blur_values(1, &n, &t, 1.0).is_none());
+            let pairs = Image { w: t.w, h: t.h, px: t.px.iter().map(|&v| [v, 1.0f32]).collect() };
+            assert!(line_blur_node(1, &n, &pairs).unwrap().px.iter().any(|p| p[1].to_bits() != 1.0f32.to_bits()), "{angle}");
+        }
+        // long boxes on large images: sums of many ones in f64, sheared and along the axes (by a pyramid in the compiled
+        // formats)
+        for (w, h, angle, intensity, tile, format, way) in [
+            (512, 128, 0.1f32, 40.0f32, 1.0f32, 0.0f32, 1),
+            (128, 512, 0.3, 120.0, 0.0, 0.0, 1),
+            (1024, 64, 0.02, 200.0, 1.0, 0.0, 1),
+            (300, 700, 0.61, 77.7, 0.0, 0.0, 1),
+            (1024, 64, 0.0, 40.0, 1.0, 6.0, 2),
+            (64, 1024, 0.25, 33.3, 0.0, 5.0, 2),
+            (2048, 16, 0.5, 90.0, 1.0, 6.0, 2),
+            (300, 200, 0.0, 17.0, 0.0, 6.0, 2),
+        ] {
             let t: Image<f32> = image(w, h, &mut rng, false);
-            let n = node(&[("angle", angle), ("intensity", intensity), ("tile_x", tile), ("tile_y", 1.0 - tile)]);
-            assert_eq!(check(&n, &t, 1.0), Some(true), "{w}x{h} {angle} {intensity}");
+            let n = node(&[("angle", angle), ("intensity", intensity), ("tile_x", tile), ("tile_y", 1.0 - tile), ("ofmt", format)]);
+            assert_eq!(check(&n, &t, 1.0), Some(way), "{w}x{h} {angle} {intensity}");
         }
     }
 

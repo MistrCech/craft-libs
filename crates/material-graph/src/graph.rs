@@ -4914,7 +4914,7 @@ fn pairs(g: crate::tex::GreyIn) -> crate::tex::Image<[f32; 2]> {
 fn line_blur_grey(id: u32, n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> Option<Result<Grey, Error>> {
     use crate::tex::Texels;
     let as_computed = !t.is_empty() && (t.width(), t.height()) == (s, hs) && !rolls(n);
-    (as_computed && crate::tex::grey_alpha_ok(t.alpha())).then(|| crate::atomic::line_blur_values(id, n, &t.floats())).flatten()
+    (as_computed && crate::tex::grey_alpha_ok(t.alpha())).then(|| crate::atomic::line_blur_values(id, n, &t.floats(), t.alpha())).flatten()
 }
 
 /// (value, alpha) pairs as a result: grey when the alpha is the same 1 or +0 everywhere, else RGBA.
@@ -5812,11 +5812,11 @@ mod grey_tests {
         assert!(n > 300, "{n} grey runs");
     }
 
-    /// A grey line blur off the axes runs on its values alone, its alpha kept, and draws the bits RGBA draws (at a size of
-    /// its own too: its input comes resized to it). Along an axis, or moved by a tile offset with a fraction, it runs on
+    /// A grey line blur runs on its values alone, its alpha kept, and draws the bits RGBA draws: off the axes and along
+    /// them, and at a size of its own (its input comes resized to it). Moved by a tile offset with a fraction, it runs on
     /// (value, alpha) pairs.
     #[test]
-    fn line_blurs_off_the_axes_run_on_the_values() {
+    fn grey_line_blurs_run_on_the_values() {
         let values_only = |set: &str| {
             VALUES_ONLY.with(|c| c.set(0));
             for compiled in [false, true] {
@@ -5830,10 +5830,14 @@ mod grey_tests {
             "intensity=12 angle=0.6 ofmt=6",
             "intensity=3 angle=0.3 tile_y=1",
             "intensity=3 angle=0.1 osize_rel=-1",
+            "intensity=3 angle=0.25",
+            "intensity=3 angle=0 ofmt=6",
+            "intensity=9 angle=0.5 ofmt=5 tile_y=0",
+            "intensity=2 angle=0 osize_rel=-1",
         ] {
             assert!(values_only(set) > 0, "{set}");
         }
-        for set in ["intensity=3 angle=0.25", "intensity=3 angle=0 ofmt=6", "intensity=3 angle=0.1 tile_x=0.5", "intensity=3 angle=0.1 tile_y=1.25"] {
+        for set in ["intensity=3 angle=0.1 tile_x=0.5", "intensity=3 angle=0.1 tile_y=1.25", "intensity=3 angle=0 tile_x=0.5"] {
             assert_eq!(values_only(set), 0, "{set}");
         }
     }
