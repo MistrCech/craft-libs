@@ -5,9 +5,9 @@
 //! rest of the pixels need neither. Each operation computes exactly what the interpreter's computes, rounding included.
 
 use super::code::{Code, FlatShape, Inst, NONE};
-use super::{B, FnEnv, HUGE, Num, Op, Prog, U, Value, clean, div_large, engine_atan2, engine_sin, gpu_turn, sample_filtered};
+use super::{B, FnEnv, HUGE, Num, Op, Prog, U, Value, clean, div_large, engine_atan2, engine_sin, gpu_turn, sample_filtered_as, sample_px};
 use crate::math;
-use crate::tex::lum;
+use crate::tex::{GreyIn, ImgRef, Texels, lum};
 
 /// An operand: where its lanes start, and whether it has one lane that serves every lane of the result.
 #[derive(Clone, Copy)]
@@ -252,21 +252,10 @@ fn wide_op(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv, single: bool)
         }
         FOp::Sample { d, at, image, filter, grey } => {
             let (us, vs) = (row(s, at), row(s, at + 1));
-            let mut out = [[0.0; WIDE]; 4];
-            for (k, (&u, &v)) in us.iter().zip(&vs).take(m).enumerate() {
-                let (u, v) = (u as f32, v as f32);
-                let px = match (env.images.get(image as usize), filter) {
-                    (None, _) => [0.0; 4],
-                    (Some((_, t)), Some(f)) => sample_filtered(*t, u, v, f),
-                    (Some((_, t)), None) => t.sample(u, v),
-                };
-                let px = if grey { [lum(px), 0.0, 0.0, 0.0] } else { px };
-                for (o, x) in out.iter_mut().zip(px) {
-                    if let Some(o) = o.get_mut(k) {
-                        *o = f64::from(x);
-                    }
-                }
-            }
+            let out = match env.images.get(image as usize) {
+                None => [[0.0; WIDE]; 4],
+                Some((_, t)) => sample_image_row(*t, (&us, &vs), m, filter, grey),
+            };
             for (k, r) in (0..).zip(&out).take(if grey { 1 } else { 4 }) {
                 put_row(s, d + k, r, m, single);
             }
@@ -280,6 +269,39 @@ fn wide_op(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv, single: bool)
             put_row(s, d + 1, &y, m, single);
         }
     }
+}
+
+/// The pixels of `t` at the first `m` of a row's (u, v), as [`sample_px`] reads them, a lane for each channel (grey:
+/// their luminance in lane 0), the kind of image chosen once for the row.
+fn sample_image_row(t: ImgRef, uv: (&[f64; WIDE], &[f64; WIDE]), m: usize, filter: Option<u32>, grey: bool) -> [[f64; WIDE]; 4] {
+    match t {
+        ImgRef::Rgba(t) => sample_row(t, |p| p, uv, m, filter, grey),
+        ImgRef::Grey(GreyIn::F(g, a)) => sample_row(g, |x| [x, x, x, a], uv, m, filter, grey),
+        ImgRef::Grey(GreyIn::Q(g)) => sample_row(g, |x| [x, x, x, g.alpha], uv, m, filter, grey),
+    }
+}
+
+/// [`sample_image_row`] of an image of one kind; `rgba` makes a pixel of it the RGBA one [`sample_px`] gives.
+#[inline(always)]
+fn sample_row<T: Texels>(
+    t: &T,
+    rgba: impl Fn(T::P) -> [f32; 4],
+    uv: (&[f64; WIDE], &[f64; WIDE]),
+    m: usize,
+    filter: Option<u32>,
+    grey: bool,
+) -> [[f64; WIDE]; 4] {
+    let mut out = [[0.0; WIDE]; 4];
+    for (k, (&u, &v)) in uv.0.iter().zip(uv.1).take(m).enumerate() {
+        let px = rgba(sample_filtered_as(t, u as f32, v as f32, filter));
+        let px = if grey { [lum(px), 0.0, 0.0, 0.0] } else { px };
+        for (o, x) in out.iter_mut().zip(px) {
+            if let Some(o) = o.get_mut(k) {
+                *o = f64::from(x);
+            }
+        }
+    }
+    out
 }
 
 /// One lane of [`super::unary`] on a float, before `clean`.
@@ -646,10 +668,9 @@ impl Flat {
                 }
                 FOp::Sample { d, at, image, filter, grey } => {
                     let (u, v) = (get(s, at) as f32, get(s, at + 1) as f32);
-                    let px = match (env.images.get(image as usize), filter) {
-                        (None, _) => [0.0; 4],
-                        (Some((_, t)), Some(f)) => sample_filtered(*t, u, v, f),
-                        (Some((_, t)), None) => t.sample(u, v),
+                    let px = match env.images.get(image as usize) {
+                        None => [0.0; 4],
+                        Some((_, t)) => sample_px(*t, u, v, filter),
                     };
                     if grey {
                         put(s, d as usize, f64::from(lum(px)));
@@ -737,6 +758,106 @@ impl Flat {
 /// Flag `i`, false past the end.
 fn get_flag(f: &[bool], i: u32) -> bool {
     f.get(i as usize).copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::{WIDE, sample_image_row, sample_px};
+    use crate::func::sample_filtered;
+    use crate::tex::{Grey, Grey16, GreyIn, Image, ImgRef, Tex, lum};
+
+    /// A pixel read as the programs read it before: the kind of image matched for each pixel and each texel.
+    fn px_by_pixel(t: ImgRef, u: f32, v: f32, filter: Option<u32>) -> [f32; 4] {
+        match filter {
+            Some(f) => sample_filtered(t, u, v, f),
+            None => t.sample(u, v),
+        }
+    }
+
+    /// A row read as the wide programs read it before, a pixel at a time.
+    fn row_by_pixel(t: ImgRef, uv: (&[f64; WIDE], &[f64; WIDE]), m: usize, filter: Option<u32>, grey: bool) -> [[f64; WIDE]; 4] {
+        let mut out = [[0.0; WIDE]; 4];
+        for (k, (&u, &v)) in uv.0.iter().zip(uv.1).take(m).enumerate() {
+            let px = px_by_pixel(t, u as f32, v as f32, filter);
+            let px = if grey { [lum(px), 0.0, 0.0, 0.0] } else { px };
+            for (o, x) in out.iter_mut().zip(px) {
+                o[k] = f64::from(x);
+            }
+        }
+        out
+    }
+
+    fn bits(r: &[[f64; WIDE]; 4]) -> Vec<u64> {
+        r.iter().flatten().map(|x| x.to_bits()).collect()
+    }
+
+    /// Reading with the kind of image chosen once, a pixel or a row at a time, reads what matching it for each pixel
+    /// and texel did: RGBA, grey floats with either alpha and grey steps of 8 and 16 bits, small and thin images,
+    /// positions outside 0..1, on the edges, none and infinite ones, every filter and none, grey and colour.
+    #[test]
+    fn reading_an_image_of_one_kind_is_reading_it_by_pixels() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32
+        };
+        let special = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.0, 1e30, -1e30, 1e-30, 0.5, -0.5, 2.0];
+        let filters = [None, Some(0), Some(1), Some(2), Some(3), Some(5), Some(6)];
+        let mut cases = 0;
+        for (w, h) in [(1, 1), (3, 5), (16, 16), (7, 1), (2, 9)] {
+            let value = |i: usize, r: u32| match i % 13 {
+                3 => f32::NAN,
+                7 => f32::INFINITY,
+                9 => -0.0,
+                11 => 1e30,
+                _ => r as f32 / u32::MAX as f32 * 2.0 - 0.5,
+            };
+            let tex: Tex = Image {
+                w,
+                h,
+                px: (0..w * h).map(|i| [value(i, next()), value(i + 1, next()), value(i + 5, next()), value(i + 2, next())]).collect(),
+            };
+            let grey: Grey = Image { w, h, px: (0..w * h).map(|i| value(i, next())).collect() };
+            let q8 = Grey16 { w, h, px: (0..w * h).map(|_| (next() % 256) as u16).collect(), div: 255.0, alpha: 1.0 };
+            let q16 = Grey16 { w, h, px: (0..w * h).map(|_| (next() % 65536) as u16).collect(), div: 65535.0, alpha: 0.0 };
+            let images = [
+                ImgRef::Rgba(&tex),
+                ImgRef::Grey(GreyIn::F(&grey, 1.0)),
+                ImgRef::Grey(GreyIn::F(&grey, 0.0)),
+                ImgRef::Grey(GreyIn::Q(&q8)),
+                ImgRef::Grey(GreyIn::Q(&q16)),
+            ];
+            let edges = [0.5 / w as f32, 1.0 - 0.5 / w as f32, 0.5 / h as f32, 1.0 - 0.5 / h as f32];
+            for round in 0..40 {
+                let mut position = |k: usize| -> f64 {
+                    match next() % 8 {
+                        0 => f64::from(special[k % special.len()]),
+                        1 => f64::from(edges[k % edges.len()]),
+                        2 => f64::from(next()) / f64::from(u32::MAX) * 1e-3 + 0.1,
+                        _ => f64::from(next()) / f64::from(u32::MAX) * 6.0 - 3.0,
+                    }
+                };
+                let us: [f64; WIDE] = std::array::from_fn(&mut position);
+                let vs: [f64; WIDE] = std::array::from_fn(&mut position);
+                let m = [WIDE, 1, 37, 0][round % 4];
+                for t in images {
+                    for filter in filters {
+                        for (&u, &v) in us.iter().zip(&vs) {
+                            let (u, v) = (u as f32, v as f32);
+                            let (one, by_pixel) = (sample_px(t, u, v, filter), px_by_pixel(t, u, v, filter));
+                            assert_eq!(one.map(f32::to_bits), by_pixel.map(f32::to_bits), "{w}x{h} at ({u}, {v}), filter {filter:?}");
+                            cases += 1;
+                        }
+                        for grey in [false, true] {
+                            let (row, by_pixel) = (sample_image_row(t, (&us, &vs), m, filter, grey), row_by_pixel(t, (&us, &vs), m, filter, grey));
+                            assert_eq!(bits(&row), bits(&by_pixel), "{w}x{h} row of {m}, filter {filter:?}, grey {grey}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 400_000, "{cases} pixels read");
+    }
 }
 
 #[cfg(test)]

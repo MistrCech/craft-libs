@@ -11,8 +11,8 @@
 
 use super::code::{Code, FLOOR_ENV, FLOOR_PASS, FLOOR_RUN, FLOORS, Inst, NONE, build};
 use super::{
-    B, FnEnv, FnState, Num, Op, Prog, Value, binary, build_vec_ref, clamp3, clean, coerce, div_large, kind_of, lerp3, lum, map1, rnd,
-    sample_filtered, smooth3, swizzle,
+    B, FnEnv, FnState, Num, Op, Prog, Value, binary, build_vec_ref, clamp3, clean, coerce, div_large, kind_of, lerp3, lum, map1, rnd, sample_px,
+    smooth3, swizzle,
 };
 use crate::graph::Pin;
 use crate::lcg_rand as sr;
@@ -633,10 +633,9 @@ fn sample(p: &Prog, c: &Code, inst: &Inst, env: &FnEnv, fr: &mut Frame) -> Resul
         None => info.and_then(|info| env.image(&info.slot)),
     };
     // A slot without an image reads zero.
-    let s = match (image, info.and_then(|info| info.filter)) {
-        (None, _) => [0.0; 4],
-        (Some(t), Some(f)) => sample_filtered(t, u, v, f),
-        (Some(t), None) => t.sample(u, v),
+    let s = match image {
+        None => [0.0; 4],
+        Some(t) => sample_px(t, u, v, info.and_then(|info| info.filter)),
     };
     Ok(if inst.op == Op::SampleGray { Value::float(lum(s) as f64) } else { Value::vec(4, [s[0] as f64, s[1] as f64, s[2] as f64, s[3] as f64]) })
 }

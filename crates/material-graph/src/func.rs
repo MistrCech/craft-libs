@@ -28,7 +28,7 @@ pub use wgsl::PixelShader;
 use crate::graph::{Graph, Pin, Spec};
 use crate::math;
 use crate::noise::rnd;
-use crate::tex::{ImgRef, get, lum};
+use crate::tex::{GreyIn, ImgRef, Texels, get, lum};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -36,7 +36,9 @@ use std::sync::Arc;
 /// at the limit.
 const HUGE: f64 = 1e30;
 
-/// A pixel of `t` at (u, v): `filter` bit 0 bilinear, else nearest; bit 1 keep the edge, else repeat.
+/// A pixel of `t` at (u, v): `filter` bit 0 bilinear, else nearest; bit 1 keep the edge, else repeat. The reference
+/// reads with it, the programs with [`sample_px`].
+#[cfg(test)]
 fn sample_filtered(t: ImgRef, u: f32, v: f32, filter: u32) -> [f32; 4] {
     let (u, v) = if filter & 2 != 0 { (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)) } else { (u, v) };
     if filter & 1 == 0 {
@@ -51,6 +53,43 @@ fn sample_filtered(t: ImgRef, u: f32, v: f32, filter: u32) -> [f32; 4] {
         return t.sample(u.clamp(hx, 1.0 - hx), v.clamp(hy, 1.0 - hy));
     }
     t.sample(u, v)
+}
+
+/// [`sample_filtered`] of an image of one kind, as its own pixels (`None`: bilinear and wrapped, [`Texels::sample`]):
+/// the same reads, the kind chosen by the caller once and not again for each texel.
+#[inline(always)]
+fn sample_filtered_as<T: Texels>(t: &T, u: f32, v: f32, filter: Option<u32>) -> T::P {
+    let Some(filter) = filter else { return t.sample(u, v) };
+    let (u, v) = if filter & 2 != 0 { (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)) } else { (u, v) };
+    if filter & 1 == 0 {
+        let at = |a: f32, n: usize| {
+            let i = (a * n as f32).floor() as i64;
+            if filter & 2 != 0 { i.clamp(0, n as i64 - 1) } else { i }
+        };
+        return t.at(at(u, t.width()), at(v, t.height()));
+    }
+    if filter & 2 != 0 {
+        let (hx, hy) = (0.5 / t.width() as f32, 0.5 / t.height() as f32);
+        return t.sample(u.clamp(hx, 1.0 - hx), v.clamp(hy, 1.0 - hy));
+    }
+    t.sample(u, v)
+}
+
+/// A pixel of `t` at (u, v) as [`sample_filtered`] reads it, or [`ImgRef::sample`] without a filter: the kind of image
+/// chosen once, not for each of the texels read.
+#[inline]
+fn sample_px(t: ImgRef, u: f32, v: f32, filter: Option<u32>) -> [f32; 4] {
+    match t {
+        ImgRef::Rgba(t) => sample_filtered_as(t, u, v, filter),
+        ImgRef::Grey(GreyIn::F(g, a)) => {
+            let x = sample_filtered_as(g, u, v, filter);
+            [x, x, x, a]
+        }
+        ImgRef::Grey(GreyIn::Q(g)) => {
+            let x = sample_filtered_as(g, u, v, filter);
+            [x, x, x, g.alpha]
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ values
