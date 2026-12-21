@@ -22,7 +22,7 @@
 
 use crate::context::Cancel;
 use crate::func::{FnEnv, FnFrame, FnState, Prog, Value, compile_named};
-use crate::graph::{Graph, Node, Spec};
+use crate::graph::{Graph, Spec};
 use crate::lcg_rand;
 use crate::math;
 use crate::tex::{ImgRef, Tex};
@@ -223,13 +223,16 @@ impl Canvas {
 }
 
 struct Walk<'a> {
-    g: &'a Graph,
     ctx: &'a Context<'a>,
     target: Target<'a>,
     cancel: Option<Cancel>,
     state: FnState,
-    progs: BTreeMap<String, (Prog, FnFrame)>,
-    seed: u32,
+    /// the program's nodes as the walk reads them ([`Plan`]), by id
+    plans: Arc<BTreeMap<u32, Plan>>,
+    /// the functions the nodes' parameters name, one per name: compiled when first run
+    functions: Vec<Function<'a>>,
+    /// what the functions read of the walk that doesn't change while it walks (the record's index and cell are set per run)
+    env: FnEnv<'a>,
     /// The compiled-graph generator's state of the record being walked; none for the fx-map's own parameters.
     rng: Option<u32>,
     /// `f_pos` in the program's expressions: the centre of the cell being walked (measured).
@@ -292,98 +295,239 @@ fn tree_depth(g: &Graph, id: u32, memo: &mut BTreeMap<u32, i32>, guard: u32) -> 
     d
 }
 
+/// A parameter of a program node that a function can give (`fn.<name>`).
+#[derive(Clone, Copy)]
+enum Param {
+    Luminance,
+    BranchOffset,
+    Offset,
+    Size,
+    Rotation,
+    Variation,
+    ImageIndex,
+    Seed,
+    Count,
+    Cond,
+    Init,
+    Background,
+    Roughness,
+    Opacity,
+    Frame,
+    FrameOffset,
+}
+
+impl Param {
+    const ALL: [Param; 16] = [
+        Param::Luminance,
+        Param::BranchOffset,
+        Param::Offset,
+        Param::Size,
+        Param::Rotation,
+        Param::Variation,
+        Param::ImageIndex,
+        Param::Seed,
+        Param::Count,
+        Param::Cond,
+        Param::Init,
+        Param::Background,
+        Param::Roughness,
+        Param::Opacity,
+        Param::Frame,
+        Param::FrameOffset,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Param::Luminance => "luminance",
+            Param::BranchOffset => "branch_offset",
+            Param::Offset => "offset",
+            Param::Size => "size",
+            Param::Rotation => "rotation",
+            Param::Variation => "variation",
+            Param::ImageIndex => "image_index",
+            Param::Seed => "seed",
+            Param::Count => "count",
+            Param::Cond => "cond",
+            Param::Init => "init",
+            Param::Background => "background",
+            Param::Roughness => "roughness",
+            Param::Opacity => "opacity",
+            Param::Frame => "frame",
+            Param::FrameOffset => "frame_offset",
+        }
+    }
+}
+
+/// The inputs of a program node the walk follows, and their indices.
+const PLAN_INPUTS: [&str; 9] = ["in", "first", "body", "a", "b", "q0", "q1", "q2", "q3"];
+const IN: usize = 0;
+const FIRST: usize = 1;
+const BODY: usize = 2;
+const A: usize = 3;
+const B: usize = 4;
+const Q0: usize = 5;
+
+/// The kinds of program node the walk tells apart.
+#[derive(Clone, Copy, PartialEq)]
+enum PlanKind {
+    Out,
+    Iterate,
+    Switch,
+    Quadrant,
+    Other,
+}
+
+/// A program node as the walk reads it, looked up once instead of at every record: its kind, the slots of its
+/// parameters' functions in [`Walk::functions`], the numbers of its parameters (`<name>`, `<name>_x`, `<name>_y`), its
+/// inputs (by [`PLAN_INPUTS`]) and what a quadrant draws.
+struct Plan {
+    kind: PlanKind,
+    functions: [Option<usize>; Param::ALL.len()],
+    nums: [[Option<f32>; 3]; Param::ALL.len()],
+    ins: [Option<u32>; PLAN_INPUTS.len()],
+    look: Look,
+}
+
+/// What a quadrant node's numbers say about its drawing.
+#[derive(Clone, Copy)]
+struct Look {
+    draws: bool,
+    pattern: i32,
+    image: bool,
+    keep_larger: bool,
+    filter: i32,
+    /// `image_index`, or in texts before format 3 its `pattern` number
+    image_index: f32,
+}
+
+/// A function a parameter names: its name until it first runs, then compiled with its registers.
+enum Function<'a> {
+    Named(&'a str),
+    Compiled(Box<(Prog, FnFrame)>),
+}
+
+/// The plans of `program`'s nodes, and the functions they name in the order first named.
+fn plans(program: &Graph) -> (BTreeMap<u32, Plan>, Vec<Function<'_>>) {
+    let mut functions: Vec<Function<'_>> = Vec::new();
+    let mut slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let plans = program
+        .nodes
+        .iter()
+        .map(|(&id, node)| {
+            let num = |k: &str| node.nums.get(k).copied();
+            let kind = match node.kind.as_str() {
+                "pp_out" => PlanKind::Out,
+                "pp_iterate" => PlanKind::Iterate,
+                "pp_switch" => PlanKind::Switch,
+                "pp_quadrant" => PlanKind::Quadrant,
+                _ => PlanKind::Other,
+            };
+            let functions = Param::ALL.map(|p| {
+                let name = node.strs.get(&format!("fn.{}", p.name())).filter(|s| !s.is_empty())?;
+                Some(*slots.entry(name.as_str()).or_insert_with(|| {
+                    functions.push(Function::Named(name.as_str()));
+                    functions.len() - 1
+                }))
+            });
+            let nums = Param::ALL.map(|p| {
+                let name = p.name();
+                [num(name), num(&format!("{name}_x")), num(&format!("{name}_y"))]
+            });
+            let look = Look {
+                draws: num("draws").unwrap_or(0.0) > 0.5,
+                pattern: num("pattern").unwrap_or(0.0).round() as i32,
+                image: num("image").unwrap_or(0.0) > 0.5,
+                keep_larger: num("max").unwrap_or(0.0) > 0.5,
+                filter: num("image_filter").unwrap_or(0.0).round() as i32,
+                image_index: num("image_index").or_else(|| num("pattern")).unwrap_or(0.0),
+            };
+            let ins = PLAN_INPUTS.map(|slot| node.ins.get(slot).copied());
+            (id, Plan { kind, functions, nums, ins, look })
+        })
+        .collect();
+    (plans, functions)
+}
+
 impl<'a> Walk<'a> {
     fn stopped(&self) -> bool {
         self.target.full() || self.cancel.as_ref().is_some_and(Cancel::is_cancelled)
     }
 
     /// Runs a parameter's function, if it has one.
-    fn function_value(&mut self, node: &Node, name: &str) -> Result<Option<Value>, String> {
-        let Some(fname) = node.strs.get(&format!("fn.{name}")).filter(|s| !s.is_empty()) else { return Ok(None) };
-        if !self.progs.contains_key(fname) {
-            let p = compile_named(self.ctx.lib, fname)?;
+    fn function_value(&mut self, plan: &Plan, p: Param) -> Result<Option<Value>, String> {
+        let Some(slot) = plan.functions.get(p as usize).copied().flatten() else { return Ok(None) };
+        let Walk { functions, env, state, ctx, .. } = self;
+        let function = functions.get_mut(slot).ok_or("function missing")?;
+        if let Function::Named(name) = *function {
+            let p = compile_named(ctx.lib, name)?;
             let f = p.frame();
-            self.progs.insert(fname.clone(), (p, f));
+            *function = Function::Compiled(Box::new((p, f)));
         }
-        let (prog, frame) = self.progs.get_mut(fname).ok_or("function missing")?;
-        let mut env = FnEnv::new([self.ctx.size[0] as f64, self.ctx.size[1] as f64]);
-        // measured: wood_rough's tiles take their frame from `$outputsize`, the graph's 512 where the node is 16 x 64
-        if let Some([gw, gh]) = self.ctx.graph {
-            env.own = Some([self.ctx.size[0] as f64, self.ctx.size[1] as f64]);
-            env.size = [gw as f64, gh as f64];
-        }
-        env.seed = self.seed;
+        let Function::Compiled(compiled) = function else { return Err("function missing".into()) };
+        let (prog, frame) = &mut **compiled;
         env.index = self.index;
         env.cell = self.cell;
-        env.graph_inputs = self.ctx.graph_inputs;
-        for (slot, t) in crate::graph::IMAGE_SLOTS.iter().zip(self.images) {
-            env.images.push((slot, ImgRef::Rgba(t)));
-        }
-        prog.bind(&env, frame);
+        prog.bind(env, frame);
         // every expression starts from the record's state
-        self.state.lcg_state = self.rng;
-        Ok(Some(prog.run_in_bound(&env, self.pos, &mut self.state, frame)?))
+        state.lcg_state = self.rng;
+        Ok(Some(prog.run_in_bound(env, self.pos, state, frame)?))
     }
 
     /// A parameter as a value: the function `fn.<name>` if set, else the numbers `<name>` or `<name>_x`/`_y`.
-    fn param(&mut self, node: &Node, name: &str, lanes: usize, default: f32) -> Result<[f32; 2], String> {
-        if let Some(v) = self.function_value(node, name)? {
+    fn param(&mut self, plan: &Plan, p: Param, lanes: usize, default: f32) -> Result<[f32; 2], String> {
+        if let Some(v) = self.function_value(plan, p)? {
             return Ok(match v {
                 Value::Num(n) => [n.v[0] as f32, if n.lanes > 1 { n.v[1] as f32 } else { n.v[0] as f32 }],
                 Value::Bool(b) => [f32::from(u8::from(b)); 2],
                 Value::Str(_) => [default; 2],
             });
         }
-        let get = |k: &str| node.nums.get(k).copied();
-        Ok(if lanes == 1 {
-            [get(name).unwrap_or(default); 2]
-        } else {
-            [get(&format!("{name}_x")).unwrap_or(default), get(&format!("{name}_y")).unwrap_or(default)]
-        })
+        let [one, x, y] = plan.nums.get(p as usize).copied().unwrap_or_default();
+        Ok(if lanes == 1 { [one.unwrap_or(default); 2] } else { [x.unwrap_or(default), y.unwrap_or(default)] })
     }
 
     /// Luminance, in all four channels: an expression of a colour fx-map gives a colour; a number is a gray with alpha 1.
-    fn luminance(&mut self, node: &Node) -> Result<[f32; 4], String> {
-        if let Some(Value::Num(n)) = self.function_value(node, "luminance")? {
+    fn luminance(&mut self, plan: &Plan) -> Result<[f32; 4], String> {
+        if let Some(Value::Num(n)) = self.function_value(plan, Param::Luminance)? {
             let v = n.v.map(|x| x as f32);
             return Ok(if n.lanes >= 3 { [v[0], v[1], v[2], if n.lanes > 3 { v[3] } else { 1.0 }] } else { [v[0], v[0], v[0], 1.0] });
         }
-        let v = node.nums.get("luminance").copied().unwrap_or(1.0);
+        let v = plan.nums.get(Param::Luminance as usize).and_then(|n| n[0]).unwrap_or(1.0);
         Ok([v, v, v, 1.0])
     }
 
     /// A record's seed word or expression, which adds to the state it was given.
-    fn seed_of(&mut self, node: &Node) -> Result<u32, String> {
-        Ok(match self.function_value(node, "seed")? {
+    fn seed_of(&mut self, plan: &Plan) -> Result<u32, String> {
+        Ok(match self.function_value(plan, Param::Seed)? {
             Some(Value::Num(n)) => n.v[0] as i64 as u32,
-            _ => node.nums.get("seed").map_or(0, |s| *s as u32),
+            _ => plan.nums.get(Param::Seed as usize).and_then(|n| n[0]).map_or(0, |s| s as u32),
         })
     }
 
     /// The fx-map's own expressions run first: they can set variables the program reads.
-    fn run_host_expressions(&mut self, node: &Node) -> Result<(), String> {
-        self.function_value(node, "init")?;
+    fn run_host_expressions(&mut self, plan: &Plan) -> Result<(), String> {
+        self.function_value(plan, Param::Init)?;
         let scalar = |v: Option<Value>| match v {
             Some(Value::Num(n)) => Some(n.v[0] as f32),
             _ => None,
         };
-        if let Some(bg) = scalar(self.function_value(node, "background")?) {
+        if let Some(bg) = scalar(self.function_value(plan, Param::Background)?) {
             // (a new background covers what was drawn before it)
             self.flush();
             self.target.set_background(bg.clamp(0.0, 1.0));
         }
-        if let Some(r) = scalar(self.function_value(node, "roughness")?) {
+        if let Some(r) = scalar(self.function_value(plan, Param::Roughness)?) {
             self.levels = depth_levels(r, self.tree_depth);
         }
-        if let Some(o) = scalar(self.function_value(node, "opacity")?) {
+        if let Some(o) = scalar(self.function_value(plan, Param::Opacity)?) {
             self.opacity = o;
         }
-        if let Some(Value::Num(n)) = self.function_value(node, "frame")?
+        if let Some(Value::Num(n)) = self.function_value(plan, Param::Frame)?
             && n.lanes == 4
         {
             self.region = [n.v[0] as f32, n.v[1] as f32, n.v[2] as f32, n.v[3] as f32];
         }
-        if let Some(Value::Num(n)) = self.function_value(node, "frame_offset")?
+        if let Some(Value::Num(n)) = self.function_value(plan, Param::FrameOffset)?
             && n.lanes == 4
         {
             self.period = periods([n.v[0] as f32, n.v[1] as f32, n.v[2] as f32, n.v[3] as f32]);
@@ -391,8 +535,9 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    fn child(&mut self, node: &Node, slot: &str, cell: Cell, depth: u32, quads: usize) -> Result<(), String> {
-        if let Some(c) = node.ins.get(slot).copied() {
+    /// Walks input `slot` (an index into [`PLAN_INPUTS`]) of a node, if it has one.
+    fn child(&mut self, plan: &Plan, slot: usize, cell: Cell, depth: u32, quads: usize) -> Result<(), String> {
+        if let Some(c) = plan.ins.get(slot).copied().flatten() {
             self.visit(c, cell, depth + 1, quads)?;
         }
         Ok(())
@@ -402,23 +547,24 @@ impl<'a> Walk<'a> {
         if depth > MAX_DEPTH || self.instances >= MAX_INSTANCES || self.stopped() {
             return Ok(());
         }
-        let Some(node) = self.g.nodes.get(&id) else { return Ok(()) };
+        let plans = Arc::clone(&self.plans);
+        let Some(plan) = plans.get(&id) else { return Ok(()) };
         self.pos = [f64::from(cell.x), f64::from(cell.y)];
         self.cell = [f64::from(cell.w), quads as f64];
-        match node.kind.as_str() {
-            "pp_out" => {
-                self.run_host_expressions(node)?;
-                self.rng = Some(self.seed_of(node)?);
-                self.child(node, "in", cell, depth, quads)?
+        match plan.kind {
+            PlanKind::Out => {
+                self.run_host_expressions(plan)?;
+                self.rng = Some(self.seed_of(plan)?);
+                self.child(plan, IN, cell, depth, quads)?
             }
-            "pp_iterate" => {
+            PlanKind::Iterate => {
                 let above = self.rng;
-                let mut state = above.unwrap_or(0).wrapping_add(self.seed_of(node)?);
+                let mut state = above.unwrap_or(0).wrapping_add(self.seed_of(plan)?);
                 self.rng = Some(state);
-                let count = self.param(node, "count", 1, 1.0)?[0].round().clamp(0.0, MAX_INSTANCES as f32) as i64;
+                let count = self.param(plan, Param::Count, 1, 1.0)?[0].round().clamp(0.0, MAX_INSTANCES as f32) as i64;
                 let outer = self.index;
                 self.index = 0;
-                self.child(node, "first", cell, depth, quads)?;
+                self.child(plan, FIRST, cell, depth, quads)?;
                 for i in 0..count {
                     if self.instances >= MAX_INSTANCES || self.stopped() {
                         break;
@@ -426,37 +572,36 @@ impl<'a> Walk<'a> {
                     self.index = i;
                     state = lcg_rand::step(lcg_rand::ITERATION, state);
                     self.rng = Some(state);
-                    self.child(node, "body", cell, depth, quads)?;
+                    self.child(plan, BODY, cell, depth, quads)?;
                 }
                 self.index = outer;
                 self.rng = above;
             }
-            "pp_switch" => {
+            PlanKind::Switch => {
                 let above = self.rng;
-                self.rng = Some(above.unwrap_or(0).wrapping_add(self.seed_of(node)?));
-                let c = self.param(node, "cond", 1, 0.0)?[0];
-                self.child(node, if c != 0.0 { "b" } else { "a" }, cell, depth, quads)?;
+                self.rng = Some(above.unwrap_or(0).wrapping_add(self.seed_of(plan)?));
+                let c = self.param(plan, Param::Cond, 1, 0.0)?[0];
+                self.child(plan, if c != 0.0 { B } else { A }, cell, depth, quads)?;
                 self.rng = above;
             }
-            "pp_quadrant" => {
+            PlanKind::Quadrant => {
                 let above = self.rng;
-                self.rng = Some(above.unwrap_or(0).wrapping_add(self.seed_of(node)?));
+                self.rng = Some(above.unwrap_or(0).wrapping_add(self.seed_of(plan)?));
                 // in the order the engine stores them: an expression can set what a later one reads
-                let luminance = self.luminance(node)?;
-                let bo = self.param(node, "branch_offset", 2, 0.0)?;
-                let off = self.param(node, "offset", 2, 0.0)?;
-                let size = self.param(node, "size", 2, 1.0)?;
-                let rot = self.param(node, "rotation", 1, 0.0)?[0];
-                let variation = self.param(node, "variation", 1, 0.0)?[0];
+                let luminance = self.luminance(plan)?;
+                let bo = self.param(plan, Param::BranchOffset, 2, 0.0)?;
+                let off = self.param(plan, Param::Offset, 2, 0.0)?;
+                let size = self.param(plan, Param::Size, 2, 1.0)?;
+                let rot = self.param(plan, Param::Rotation, 1, 0.0)?[0];
+                let variation = self.param(plan, Param::Variation, 1, 0.0)?[0];
                 // an image quadrant's input: `image_index`, or in texts before format 3 its `pattern` number
-                let image_index =
-                    self.param(node, "image_index", 1, node.nums.get("image_index").or_else(|| node.nums.get("pattern")).copied().unwrap_or(0.0))?[0];
+                let image_index = self.param(plan, Param::ImageIndex, 1, plan.look.image_index)?[0];
                 let here = Cell { x: cell.x + bo[0], y: cell.y + bo[1], ..cell };
-                if node.nums.get("draws").copied().unwrap_or(0.0) > 0.5 {
+                if plan.look.draws {
                     let level = self.levels.get(quads).copied().unwrap_or(0.0);
                     let k = level * self.opacity;
                     self.draw(
-                        node,
+                        plan.look,
                         here,
                         off,
                         size,
@@ -467,35 +612,35 @@ impl<'a> Walk<'a> {
                     );
                 }
                 for (q, (slot, (dx, dy))) in
-                    ["q0", "q1", "q2", "q3"].iter().zip([(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)]).enumerate()
+                    [Q0, Q0 + 1, Q0 + 2, Q0 + 3].into_iter().zip([(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)]).enumerate()
                 {
                     let sub = Cell { x: here.x + dx * here.w, y: here.y + dy * here.h, w: here.w * 0.5, h: here.h * 0.5 };
                     let parent = self.rng;
                     self.rng = parent.map(|s| lcg_rand::child_state(s, q, quads + 1));
-                    self.child(node, slot, sub, depth, quads + 1)?;
+                    self.child(plan, slot, sub, depth, quads + 1)?;
                     self.rng = parent;
                 }
                 self.rng = above;
             }
-            _ => {}
+            PlanKind::Other => {}
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw(&mut self, node: &Node, cell: Cell, off: [f32; 2], size: [f32; 2], rot: f32, variation: f32, image_index: f32, brightness: [f32; 4]) {
-        let pattern = node.nums.get("pattern").copied().unwrap_or(0.0).round() as i32;
+    fn draw(&mut self, look: Look, cell: Cell, off: [f32; 2], size: [f32; 2], rot: f32, variation: f32, image_index: f32, brightness: [f32; 4]) {
+        let pattern = look.pattern;
         // an index past the inputs takes the last one (measured: an index expression of 2 to 5 over two inputs draws the second;
         // fabric_lace's 2 + floor(2.99 v) over three inputs drew nothing in ours, mean 114 off)
         let image_index = image_index.max(0.0).min(self.images.len().saturating_sub(1) as f32);
         // an image pattern: byte 1 is an index into the node's inputs, the image fills the pattern's box
-        let image = if node.nums.get("image").copied().unwrap_or(0.0) > 0.5 {
+        let image = if look.image {
             let Some(t) = self.images.get(image_index as usize).copied() else { return };
             Some(t)
         } else {
             None
         };
-        let keep_larger = node.nums.get("max").copied().unwrap_or(0.0) > 0.5;
+        let keep_larger = look.keep_larger;
         self.instances += 1;
         let (cx, cy) = (cell.x + off[0], cell.y + off[1]);
         // half the pattern's box, signed: a negative size flips it
@@ -515,7 +660,7 @@ impl<'a> Walk<'a> {
         let projected = |a: f32, b: f32, pixels: i64| ((hw * a).abs() + (hh * b).abs()) / norm + 1.0 / pixels as f32;
         let (rad_x, rad_y) = (projected(cs, sn, cw).min(rad), projected(sn, cs, ch).min(rad));
         // 0: the pyramid level for the footprint, bilinear. 1: the image itself, bilinear. 2: the image itself, nearest.
-        let filter = node.nums.get("image_filter").copied().unwrap_or(0.0).round() as i32;
+        let filter = look.filter;
         // instances come by the thousand and mostly share a level, so a level is made once
         let image_mip = image.and_then(|t| {
             if filter != 0 {
@@ -1305,17 +1450,29 @@ fn walk_program<'a>(
         Target::Cpu(_) => crate::context::current_cancel(),
         Target::Raster(raster) => Some(raster.cancel.clone()),
     };
+    let (plans, functions) = plans(program);
+    let mut env = FnEnv::new([ctx.size[0] as f64, ctx.size[1] as f64]);
+    // measured: wood_rough's tiles take their frame from `$outputsize`, the graph's 512 where the node is 16 x 64
+    if let Some([gw, gh]) = ctx.graph {
+        env.own = Some([ctx.size[0] as f64, ctx.size[1] as f64]);
+        env.size = [gw as f64, gh as f64];
+    }
+    env.seed = seed.wrapping_add(ctx.seed);
+    env.graph_inputs = ctx.graph_inputs;
+    for (slot, t) in crate::graph::IMAGE_SLOTS.iter().zip(images) {
+        env.images.push((slot, ImgRef::Rgba(t)));
+    }
     let mut walk = Walk {
-        g: program,
         ctx,
         target,
         cancel,
         state: FnState::default(),
-        progs: BTreeMap::new(),
+        plans: Arc::new(plans),
+        functions,
+        env,
         mips: BTreeMap::new(),
         supports: BTreeMap::new(),
         pending: Vec::new(),
-        seed: seed.wrapping_add(ctx.seed),
         rng: None,
         pos: [0.5, 0.5],
         cell: [1.0, 0.0],
@@ -1670,6 +1827,75 @@ mod tests {
         let ctx = Context { lib: &g.subgraphs, size: [16, 16], graph_inputs: &BTreeMap::new(), seed: 0, graph: None };
         let t = render(g.subgraphs.get("p").unwrap(), &ctx, 0, &[], None, Frame::default()).unwrap();
         assert!(at(&t, 12, 8) > 0.0 && at(&t, 0, 8) > 0.0 && at(&t, 8, 8) == 0.0);
+    }
+
+    /// Renders program `p` of `text` with the program's `seed` on a graph seeded `graph_seed`.
+    fn run_seeded(text: &str, seed: u32, graph_seed: u32) -> Tex {
+        let g = Graph::parse(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let ctx = Context { lib: &g.subgraphs, size: [16, 16], graph_inputs: &BTreeMap::new(), seed: graph_seed, graph: None };
+        render(g.subgraphs.get("p").unwrap(), &ctx, seed, &[], None, Frame::default()).unwrap()
+    }
+
+    #[test]
+    fn functions_see_the_iteration_number() {
+        // luminance f_index / 4, added up: iterations 0, 1 and 2 leave 0.75
+        let text = "size 16\nsubgraph l\nmeta kind \"function\"\nnode 2 f_index\nnode 3 f_to_float a=@2\nnode 4 f_float v=0.25\nnode 5 f_mul a=@3 b=@4\nnode 1 f_out in=@5\nend\nsubgraph p\nmeta kind \"patterns\"\nnode 1 pp_quadrant pattern=0 draws=1 fn.luminance=\"l\"\nnode 2 pp_iterate count=3 body=@1\nnode 3 pp_out in=@2\nend\nnode 1 color r=0 g=0 b=0\noutput o 1\n";
+        assert_eq!(at(&run_seeded(text, 0, 0), 8, 8), 0.75);
+    }
+
+    #[test]
+    fn functions_see_the_seed_of_the_program_and_the_graph() {
+        // luminance f_seed / 8: the program's 2 and the graph's 3
+        let text = "size 16\nsubgraph l\nmeta kind \"function\"\nnode 2 f_seed\nnode 3 f_to_float a=@2\nnode 4 f_float v=0.125\nnode 5 f_mul a=@3 b=@4\nnode 1 f_out in=@5\nend\nsubgraph p\nmeta kind \"patterns\"\nnode 1 pp_quadrant pattern=0 draws=1 fn.luminance=\"l\"\nnode 2 pp_out in=@1\nend\nnode 1 color r=0 g=0 b=0\noutput o 1\n";
+        assert_eq!(at(&run_seeded(text, 2, 3), 8, 8), 0.625);
+    }
+
+    #[test]
+    fn a_records_seed_word_moves_its_draws() {
+        // f_random lcg=10 draws from the record's state, which the quadrant's seed word adds to
+        let lum = |seed: u32| {
+            let text = format!(
+                "size 16\nsubgraph l\nmeta kind \"function\"\nnode 2 f_random lcg=10\nnode 1 f_out in=@2\nend\nsubgraph p\nmeta kind \"patterns\"\nnode 1 pp_quadrant pattern=0 draws=1 seed={seed} fn.luminance=\"l\"\nnode 2 pp_out in=@1\nend\nnode 1 color r=0 g=0 b=0\noutput o 1\n"
+            );
+            at(&run_seeded(&text, 0, 0), 8, 8)
+        };
+        let draw = |state: u32| lcg_rand::output(lcg_rand::step(lcg_rand::FX_SITES[0], state)) as f32;
+        assert_eq!(lum(5), draw(5));
+        assert_eq!(lum(0), draw(0));
+        assert_ne!(lum(5), lum(0));
+    }
+
+    #[test]
+    fn a_switch_walks_a_when_the_condition_is_zero_and_b_otherwise() {
+        let pick = |cond: &str| {
+            let body = format!(
+                "node 1 pp_quadrant pattern=0 draws=1 luminance=0.25\nnode 2 pp_quadrant pattern=0 draws=1 luminance=0.75\nnode 3 pp_switch {cond} a=@1 b=@2\nnode 4 pp_out in=@3\n"
+            );
+            at(&run(&body, 16), 8, 8)
+        };
+        assert_eq!(pick("cond=0"), 0.25);
+        assert_eq!(pick(""), 0.25);
+        assert_eq!(pick("cond=1"), 0.75);
+        assert_eq!(pick("cond=-2"), 0.75);
+    }
+
+    #[test]
+    fn each_quadrant_input_walks_its_own_quarter() {
+        // q0 top left, q1 top right, q2 bottom left, q3 bottom right
+        let centres = [[4, 4], [12, 4], [4, 12], [12, 12]];
+        for (q, centre) in centres.into_iter().enumerate() {
+            let t = run(&format!("node 1 pp_quadrant pattern=0 draws=1\nnode 2 pp_quadrant draws=0 q{q}=@1\nnode 3 pp_out in=@2\n"), 16);
+            let lit: Vec<[usize; 2]> = centres.into_iter().filter(|&[x, y]| at(&t, x, y) > 0.0).collect();
+            assert_eq!(lit, vec![centre], "q{q}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_number_is_rounded_to_the_nearest_pattern() {
+        let px = |pattern: &str| run(&format!("node 1 pp_quadrant pattern={pattern} draws=1 size_x=0.8 size_y=0.8\nnode 2 pp_out in=@1\n"), 16).px;
+        assert_eq!(px("0.6"), px("1"));
+        assert_eq!(px("1.4"), px("1"));
+        assert_ne!(px("1"), px("0"));
     }
 
     #[test]
