@@ -44,8 +44,8 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
         let kinds = match style {
             0 => r.below(14),
             1 => [6, 7, 7, 8, 9, 9, 10, 0, 11, 8, 6, 13][r.below(12)],
-            // what a function made only of float operations runs straight with
-            3 => [0, 1, 2, 3, 3, 4, 5, 12, 19, 20, 21, 22, 23, 24, 29, 30, 30, 31, 32, 33, 33, 34][r.below(22)],
+            // what runs straight: float operations, and sequences (some whose first part sets a variable to a random number)
+            3 => [0, 1, 2, 3, 3, 4, 5, 12, 19, 20, 21, 22, 23, 24, 29, 30, 30, 31, 32, 33, 33, 34, 8, 35, 35][r.below(25)],
             _ => r.below(30),
         };
         let line = match kinds {
@@ -108,6 +108,15 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
                 format!("{op} a=@{x}")
             }
             34 => format!("f_vec4 x=@{x} y=@{y} z=@{z}"),
+            35 => {
+                // a sequence whose first part is the same at every pixel: a variable set to a random number (numbered
+                // apart, so that nothing else reads it)
+                let k = 10000 + 3 * at;
+                lines.push(format!("node {k} f_float v={}", r.below(5)));
+                lines.push(format!("node {} f_random seed={} b=@{k}{}", k + 1, r.below(3), if r.chance(50) { " lcg=2 k=1" } else { "" }));
+                lines.push(format!("node {} f_set a=@{} name=\"{v}\"", k + 2, k + 1));
+                format!("f_sequence a=@{} b=@{y}", k + 2)
+            }
             _ => format!("f_vec3 x=@{x} z=@{y}"),
         };
         lines.push(format!("node {at} {line}"));
@@ -193,6 +202,8 @@ fn check(src: &str, lib: &BTreeMap<String, Graph>, images: &[(&str, &Tex)], ginp
             let want = p.run_bound(&env, q, &mut one);
             let got = got.unwrap_or_else(|| panic!("no value at {q:?}\n{src}"));
             assert!(same_result(&want, &got), "a row at {q:?}: one by one {want:?}, got {got:?}\n{src}");
+            let reference = p.ref_run(&env, q);
+            assert!(same_result(&reference, &got), "a row at {q:?}: reference {reference:?}, got {got:?}\n{src}");
         }
     }
     let (want, got) = (p.run_bound(&env, [0.3, 0.6], &mut one), p.run_bound(&env, [0.3, 0.6], &mut many));
@@ -218,7 +229,7 @@ fn random_functions_match_the_reference() {
     ginputs.insert("g1".to_string(), Value::int(3));
     ginputs.insert("g0".to_string(), Value::vec(3, [1.0, 2.0, 3.0, 0.0]));
     let mut r = Rng(0x9E3779B97F4A7C15);
-    let (mut compiled, mut ran, mut wide) = (0, 0, 0);
+    let (mut compiled, mut ran, mut wide, mut through) = (0, 0, 0, 0);
     let rounds = std::env::var("TC_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6000);
     for round in 0..rounds {
         let n = 3 + r.below(if round % 10 == 0 { 45 } else { 18 });
@@ -234,14 +245,55 @@ fn random_functions_match_the_reference() {
         compiled += c as usize;
         ran += k as usize;
         wide += usize::from(d > 0);
+        through += usize::from(d > 0 && through_a_sequence(&src, &lib));
     }
     // a generator that only makes broken functions would prove nothing
-    eprintln!("{rounds} functions: {compiled} compiled, {ran} ran, {wide} ran rows together");
+    eprintln!("{rounds} functions: {compiled} compiled, {ran} ran, {wide} ran rows together, {through} of them through a sequence");
     assert!(compiled > rounds / 2 && ran > rounds / 4, "compiled {compiled}, ran {ran}");
 }
 
-/// Functions made of float operations alone, which run straight: rows of their pixels go through each operation together,
-/// and must give what each pixel gets one by one.
+/// A sequence whose first part fails at some pixels (it sets a variable to a string or a number by the position, then
+/// adds 1 to it) is no straight run's: those pixels fail, the others give the second part.
+#[test]
+fn a_sequence_whose_first_part_reads_the_position_runs_at_every_pixel() {
+    let src = "node 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\nnode 5 f_lt a=@3 b=@4\nnode 6 f_string v=\"t\"\n\
+               node 7 f_set a=@6 name=\"v\"\nnode 8 f_float v=1\nnode 9 f_sequence a=@7 b=@8\nnode 10 f_set a=@8 name=\"v\"\n\
+               node 11 f_sequence a=@10 b=@8\nnode 12 f_if cond=@5 a=@9 b=@11\nnode 13 f_get name=\"v\"\nnode 14 f_add a=@13 b=@8\n\
+               node 15 f_sequence a=@12 b=@14\nnode 16 f_add a=@3 b=@8\nnode 17 f_sequence a=@15 b=@16\nnode 1 f_out in=@17";
+    let lib = BTreeMap::new();
+    let g = Graph::parse_unchecked(&format!("meta kind \"function\"\n{src}")).unwrap();
+    let p = Prog::compile(&g, &lib).unwrap();
+    assert!(p.run(&FnEnv::new([16.0, 16.0]), [0.25, 0.5]).is_err() && p.run(&FnEnv::new([16.0, 16.0]), [0.75, 0.5]) == Ok(Value::float(1.75)));
+    assert!(!through_a_sequence(src, &lib), "a first part that reads the position is read through");
+    check(src, &lib, &[], &BTreeMap::new());
+    // the same with a first part that is the same everywhere (and sets a number) does run straight
+    let same = src.replace("node 5 f_lt a=@3 b=@4", "node 5 f_lt a=@8 b=@4");
+    assert!(through_a_sequence(&same, &lib), "a first part the same everywhere is not read through");
+    assert!(check(&same, &lib, &[], &BTreeMap::new()).2 > 0);
+    // a first part that calls a function reading the position: the same as reading it
+    let callee = src.replace(
+        "node 15 f_sequence a=@12 b=@14\nnode 16 f_add a=@3 b=@8\nnode 17 f_sequence a=@15 b=@16\nnode 1 f_out in=@17",
+        "node 15 f_sequence a=@12 b=@14\nnode 1 f_out in=@15",
+    );
+    let mut lib = BTreeMap::new();
+    lib.insert("pick".to_string(), Graph::parse_unchecked(&format!("meta kind \"function\"\n{callee}")).unwrap());
+    let src = "node 2 f_call fn=\"pick\"\nnode 3 f_pos\nnode 4 f_swizzle a=@3 mask=\"x\"\nnode 5 f_float v=1\nnode 6 f_add a=@4 b=@5\n\
+               node 7 f_sequence a=@2 b=@6\nnode 1 f_out in=@7";
+    assert!(!through_a_sequence(src, &lib), "a first part that calls a function is read through");
+    check(src, &lib, &[], &BTreeMap::new());
+}
+
+/// Whether the straight part of `src` reads a sequence through to its second part.
+fn through_a_sequence(src: &str, lib: &BTreeMap<String, Graph>) -> bool {
+    let g = Graph::parse_unchecked(&format!("meta kind \"function\"\n{src}")).unwrap_or_else(|e| panic!("{e:?}"));
+    let Ok(p) = Prog::compile(&g, lib) else { return false };
+    let c = p.code();
+    let seq = |i: &u32| c.insts.get(*i as usize).is_some_and(|inst| inst.op == Op::Seq);
+    c.flat.as_ref().is_some_and(|f| f.order.iter().any(seq))
+}
+
+/// Functions made of float operations, and sequences whose first part may do anything else, which run straight: rows of
+/// their pixels go through each operation together, and must give what each pixel gets one by one.
 #[test]
 fn rows_of_straight_functions_match_one_by_one() {
     let tex = Tex::from_fn(4, 4, |u, v| [u, v, u * v, 1.0]);
@@ -250,7 +302,7 @@ fn rows_of_straight_functions_match_one_by_one() {
     ginputs.insert("g1".to_string(), Value::float(3.0));
     ginputs.insert("g0".to_string(), Value::vec(3, [1.0, 2.0, 3.0, 0.0]));
     let mut r = Rng(0x2545F4914F6CDD1D);
-    let (mut ran, mut wide) = (0, 0);
+    let (mut ran, mut wide, mut through) = (0, 0, 0);
     let rounds = std::env::var("TC_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
     for round in 0..rounds {
         let n = 3 + r.below(if round % 10 == 0 { 60 } else { 20 });
@@ -260,9 +312,10 @@ fn rows_of_straight_functions_match_one_by_one() {
         let (_, k, d) = check(&src, &BTreeMap::new(), &images, &ginputs);
         ran += k as usize;
         wide += usize::from(d > 0);
+        through += usize::from(d > 0 && through_a_sequence(&src, &BTreeMap::new()));
     }
-    eprintln!("{rounds} straight functions: {ran} ran, {wide} ran rows together");
-    assert!(wide > rounds / 6, "ran {ran}, rows together {wide}");
+    eprintln!("{rounds} straight functions: {ran} ran, {wide} ran rows together, {through} of them through a sequence");
+    assert!(wide > rounds / 8 && through > rounds / 40, "ran {ran}, rows together {wide}, through a sequence {through}");
 }
 
 /// A sum of terms where each term sets variables from the sum before it, reading that sum twice: each node runs once.

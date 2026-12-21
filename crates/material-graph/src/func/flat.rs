@@ -465,6 +465,14 @@ pub(super) fn build(p: &Prog, c: &Code, shape: &FlatShape, env: &FnEnv, values: 
                 FOp::Gather { d, from: vec_from(&regs, inst.ins, lanes, defaults, &mut slots)?, n }
             }
             Op::SampleGray | Op::SampleColor => sample_op(c, inst, &regs, d, n, env, images)?,
+            // a sequence the shape lets run straight: its second part's value
+            Op::Seq => {
+                let (x, lb) = regs.reg(b)?;
+                if lb != n {
+                    return None;
+                }
+                FOp::Gather { d, from: [x, x + 1, x + 2, x + 3], n }
+            }
             Op::Pos if n == 2 => FOp::Pos { d },
             _ => return None,
         };

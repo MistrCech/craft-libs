@@ -79,7 +79,8 @@ pub struct Code {
 }
 
 /// The part of a function that changes from pixel to pixel, for a function that can run it straight: no variables, loops,
-/// random numbers, branches or calls, and operations [`super::flat`] does. `order` holds those nodes in order (operands
+/// random numbers, branches or calls (but in the first part of a sequence that is the same at every pixel), and
+/// operations [`super::flat`] does. `order` holds those nodes in order (operands
 /// first), `uniforms` the nodes they read that hold for a whole binding.
 pub struct FlatShape {
     pub order: Vec<u32>,
@@ -93,6 +94,43 @@ enum Class {
     Run,
     Vars,
     Impure,
+}
+
+/// What an operation itself depends on, before its operands.
+fn own_class(op: Op) -> Class {
+    match op {
+        Op::Float
+        | Op::Int
+        | Op::Bool
+        | Op::Str
+        | Op::Out
+        | Op::Pin
+        | Op::Vec(..)
+        | Op::Swizzle
+        | Op::Un(_)
+        | Op::Bin(_)
+        | Op::Clamp
+        | Op::Lerp
+        | Op::Smooth
+        | Op::If
+        | Op::Seq => Class::Const,
+        Op::ToFloat | Op::ToInt | Op::ToBool | Op::ToStr | Op::Concat => Class::Const,
+        Op::Stat(_)
+        | Op::Size
+        | Op::OwnSize
+        | Op::CellSize
+        | Op::CellDepth
+        | Op::Index
+        | Op::Count
+        | Op::Seed
+        | Op::Input
+        | Op::GraphInput
+        | Op::SampleGray
+        | Op::SampleColor => Class::Env,
+        Op::Pos | Op::Call => Class::Run,
+        Op::Get => Class::Vars,
+        Op::Set | Op::Loop | Op::Random => Class::Impure,
+    }
 }
 
 pub fn build(p: &Prog) -> Code {
@@ -154,39 +192,7 @@ pub fn build(p: &Prog) -> Code {
             c.var_names.push(name.to_string());
             v
         };
-        let mut own = match node.op {
-            Op::Float
-            | Op::Int
-            | Op::Bool
-            | Op::Str
-            | Op::Out
-            | Op::Pin
-            | Op::Vec(..)
-            | Op::Swizzle
-            | Op::Un(_)
-            | Op::Bin(_)
-            | Op::Clamp
-            | Op::Lerp
-            | Op::Smooth
-            | Op::If
-            | Op::Seq => Class::Const,
-            Op::ToFloat | Op::ToInt | Op::ToBool | Op::ToStr | Op::Concat => Class::Const,
-            Op::Stat(_)
-            | Op::Size
-            | Op::OwnSize
-            | Op::CellSize
-            | Op::CellDepth
-            | Op::Index
-            | Op::Count
-            | Op::Seed
-            | Op::Input
-            | Op::GraphInput
-            | Op::SampleGray
-            | Op::SampleColor => Class::Env,
-            Op::Pos | Op::Call => Class::Run,
-            Op::Get => Class::Vars,
-            Op::Set | Op::Loop | Op::Random => Class::Impure,
-        };
+        let mut own = own_class(node.op);
         match node.op {
             Op::Float => c.literals.push((i as u32, Value::float(num("v")))),
             Op::Int => c.literals.push((i as u32, Value::int(num("v").trunc() as i64))),
@@ -255,12 +261,7 @@ pub fn build(p: &Prog) -> Code {
         }
         inst.impure = own == Class::Impure;
         if let Some(d) = c.floor.get_mut(i) {
-            *d = match own {
-                Class::Const => FLOOR_CONST,
-                Class::Env => FLOOR_ENV,
-                Class::Run => FLOOR_RUN,
-                Class::Impure | Class::Vars => FLOOR_PASS,
-            };
+            *d = floor_of(own);
         }
         c.insts.push(inst);
     }
@@ -268,9 +269,42 @@ pub fn build(p: &Prog) -> Code {
     c
 }
 
+/// The floor of a value of class `class`.
+fn floor_of(class: Class) -> u32 {
+    match class {
+        Class::Const => FLOOR_CONST,
+        Class::Env => FLOOR_ENV,
+        Class::Run => FLOOR_RUN,
+        Class::Impure | Class::Vars => FLOOR_PASS,
+    }
+}
+
 /// What [`FlatShape`] says of `c`, if it can run straight.
+///
+/// A sequence whose first part is the same at every pixel ([`same_everywhere`]) counts as its second part: what the first
+/// part does (variables, random numbers) only operations that don't run straight could see, and the runs a frame makes
+/// before it runs straight show that it succeeds, which it then does at every pixel.
 fn flat_shape(c: &Code) -> Option<FlatShape> {
-    if *c.floor.get(c.out as usize)? != FLOOR_RUN {
+    let through: Vec<Option<u32>> = c
+        .insts
+        .iter()
+        .map(|inst| {
+            let [a, b, ..] = inst.ins;
+            (inst.op == Op::Seq && b != NONE && same_everywhere(c, a)).then_some(b)
+        })
+        .collect();
+    // the floors with each such sequence its second part's (operands come first; one that doesn't is taken as it is, and
+    // the walk below turns it down)
+    let at = |floor: &[u32], j: u32| floor.get(j as usize).or_else(|| c.floor.get(j as usize)).copied();
+    let mut floor: Vec<u32> = Vec::with_capacity(c.insts.len());
+    for (inst, part) in c.insts.iter().zip(&through) {
+        let f = match part {
+            Some(b) => at(&floor, *b)?,
+            None => inst.ins.iter().filter(|j| **j != NONE).try_fold(floor_of(own_class(inst.op)), |f, j| Some(f.max(at(&floor, *j)?)))?,
+        };
+        floor.push(f);
+    }
+    if *floor.get(c.out as usize)? != FLOOR_RUN {
         return None;
     }
     let mut seen = vec![false; c.insts.len()];
@@ -281,7 +315,7 @@ fn flat_shape(c: &Code) -> Option<FlatShape> {
             continue;
         }
         *mark = true;
-        match *c.floor.get(i as usize)? {
+        match *floor.get(i as usize)? {
             FLOOR_CONST | FLOOR_ENV => {
                 uniforms.push(i);
                 continue;
@@ -290,11 +324,13 @@ fn flat_shape(c: &Code) -> Option<FlatShape> {
             _ => return None,
         }
         let inst = c.insts.get(i as usize)?;
-        if !flat_op(c, inst) {
-            return None;
-        }
+        let ins = match *through.get(i as usize)? {
+            Some(b) => [b, NONE, NONE, NONE],
+            None if flat_op(c, inst) => inst.ins,
+            None => return None,
+        };
         order.push(i);
-        for j in inst.ins.into_iter().filter(|j| *j != NONE) {
+        for j in ins.into_iter().filter(|j| *j != NONE) {
             // straight means operands first
             if j >= i {
                 return None;
@@ -305,6 +341,25 @@ fn flat_shape(c: &Code) -> Option<FlatShape> {
     order.sort_unstable();
     uniforms.sort_unstable();
     Some(FlatShape { order, uniforms })
+}
+
+/// Whether node `a` and everything it reads give the same at every pixel of a binding: no position among them, nor a call
+/// (whose result may depend on it). Variables and random numbers start alike in every run.
+fn same_everywhere(c: &Code, a: u32) -> bool {
+    let mut seen = vec![false; c.insts.len()];
+    let mut todo = vec![a];
+    while let Some(i) = todo.pop() {
+        let (Some(mark), Some(inst)) = (seen.get_mut(i as usize), c.insts.get(i as usize)) else { return false };
+        if *mark {
+            continue;
+        }
+        *mark = true;
+        if matches!(inst.op, Op::Pos | Op::Call) {
+            return false;
+        }
+        todo.extend(inst.ins.into_iter().filter(|j| *j != NONE));
+    }
+    true
 }
 
 /// Whether [`super::flat`] does what `inst` does at each pixel.
