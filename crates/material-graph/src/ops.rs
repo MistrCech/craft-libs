@@ -490,6 +490,7 @@ pub fn colorize(t: &Tex, stops: &[(f32, [f32; 3])], interp: u32) -> Tex {
 }
 
 // ---------- blending ----------
+#[inline(always)]
 fn bm(mode: u32, f: f32, b: f32) -> f32 {
     match mode {
         0 => f,
@@ -667,6 +668,22 @@ pub(crate) fn blend_grey(fg: GreyIn, bg: GreyIn, mask: Option<GreyIn>, set: Blen
     }
     let (ow, oh) = (bg.width(), bg.height());
     let cropped = crop != [0.0, 0.0, 1.0, 1.0];
+    // the alpha the RGBA form gives from the two alphas, which must come out the same everywhere: 1 or +0
+    let (fa, ba) = (fg.alpha(), bg.alpha());
+    if mask.is_none() && !cropped {
+        // the same weight, and so the same alpha, at every pixel
+        let (alpha, m) = blend_alpha(alpha_mode, mode, fa, ba, 1.0 * opacity);
+        let values = |i: usize, out: &mut [f32]| {
+            let (mut fs, mut bs) = ([0.0f32; BLEND_BLOCK], [0.0f32; BLEND_BLOCK]);
+            for (k, out) in (0..).zip(out.chunks_mut(BLEND_BLOCK)) {
+                let (Some(fs), Some(bs)) = (fs.get_mut(..out.len()), bs.get_mut(..out.len())) else { return };
+                fg.texels_into(i + k * BLEND_BLOCK, fs);
+                bg.texels_into(i + k * BLEND_BLOCK, bs);
+                blend_values(mode, m, fs, bs, out);
+            }
+        };
+        return crate::tex::fill_grey_one_alpha(ow, oh, alpha, values, steps);
+    }
     let pixel = |i: usize| -> (f32, f32) {
         let f = fg.texel(i);
         let b = bg.texel(i);
@@ -677,41 +694,67 @@ pub(crate) fn blend_grey(fg: GreyIn, bg: GreyIn, mask: Option<GreyIn>, set: Blen
                 m = 0.0;
             }
         }
-        // the alpha the RGBA form gives from the two alphas, which must come out the same everywhere: 1 or +0
-        let (fa, ba) = (fg.alpha(), bg.alpha());
-        let m_plain = m;
-        let alpha = match alpha_mode {
-            0 | 2 | 3 | 4 if mode == 21 => ba + (fa - ba) * m,
-            4 => {
-                m *= fa;
-                ba
-            }
-            0 => {
-                let a = ba + (fa - ba) * m_plain;
-                m *= fa;
-                a
-            }
-            2 | 3 => {
-                let a = fa * m_plain + ba * (1.0 - fa * m_plain);
-                m *= fa;
-                a
-            }
-            _ => ba,
-        };
-        let v = if (32..=35).contains(&mode) {
-            compiled_blend(mode, f, b, m).clamp(0.0, 1.0)
-        } else if mode == 21 {
-            b + (f - b) * m
-        } else {
-            (b + (bm(mode, f, b).clamp(0.0, 1.0) - b) * m).clamp(0.0, 1.0)
-        };
-        (v, alpha)
+        let (alpha, m) = blend_alpha(alpha_mode, mode, fa, ba, m);
+        (blend_value(mode, f, b, m), alpha)
     };
     crate::tex::fill_grey(ow, oh, pixel, steps)
 }
 
+/// How many pixels [`blend_grey`] blends together.
+const BLEND_BLOCK: usize = 256;
+
+/// A grey blend's alpha from the two alphas and the weight `m` of the foreground, and the weight the value then takes.
+#[inline(always)]
+fn blend_alpha(alpha_mode: u32, mode: u32, fa: f32, ba: f32, m: f32) -> (f32, f32) {
+    match alpha_mode {
+        0 | 2 | 3 | 4 if mode == 21 => (ba + (fa - ba) * m, m),
+        4 => (ba, m * fa),
+        0 => (ba + (fa - ba) * m, m * fa),
+        2 | 3 => (fa * m + ba * (1.0 - fa * m), m * fa),
+        _ => (ba, m),
+    }
+}
+
+/// A grey blend's value from the foreground `f` and background `b` with the weight `m`.
+#[inline(always)]
+fn blend_value(mode: u32, f: f32, b: f32, m: f32) -> f32 {
+    if (32..=35).contains(&mode) {
+        compiled_blend(mode, f, b, m).clamp(0.0, 1.0)
+    } else if mode == 21 {
+        b + (f - b) * m
+    } else {
+        (b + (bm(mode, f, b).clamp(0.0, 1.0) - b) * m).clamp(0.0, 1.0)
+    }
+}
+
+/// [`blend_value`] of each pair of `fs` and `bs` into `out`, the mode chosen once (the common ones each a loop of their
+/// own).
+fn blend_values(mode: u32, m: f32, fs: &[f32], bs: &[f32], out: &mut [f32]) {
+    #[inline(always)]
+    fn each(fs: &[f32], bs: &[f32], out: &mut [f32], f: impl Fn(f32, f32) -> f32) {
+        for ((o, &x), &y) in out.iter_mut().zip(fs).zip(bs) {
+            *o = f(x, y);
+        }
+    }
+    match mode {
+        0 => each(fs, bs, out, |f, b| blend_value(0, f, b, m)),
+        3 => each(fs, bs, out, |f, b| blend_value(3, f, b, m)),
+        4 => each(fs, bs, out, |f, b| blend_value(4, f, b, m)),
+        5 => each(fs, bs, out, |f, b| blend_value(5, f, b, m)),
+        6 => each(fs, bs, out, |f, b| blend_value(6, f, b, m)),
+        7 => each(fs, bs, out, |f, b| blend_value(7, f, b, m)),
+        21 => each(fs, bs, out, |f, b| blend_value(21, f, b, m)),
+        32 => each(fs, bs, out, |f, b| blend_value(32, f, b, m)),
+        33 => each(fs, bs, out, |f, b| blend_value(33, f, b, m)),
+        34 => each(fs, bs, out, |f, b| blend_value(34, f, b, m)),
+        35 => each(fs, bs, out, |f, b| blend_value(35, f, b, m)),
+        _ => each(fs, bs, out, |f, b| blend_value(mode, f, b, m)),
+    }
+}
+
 /// The blending modes of compiled graphs in which the opacity scales the foreground (or, for divide, acts before the
 /// result is limited to 0..1), so the result is not a mix of the background and the limited blend.
+#[inline(always)]
 fn compiled_blend(mode: u32, f: f32, b: f32, opacity: f32) -> f32 {
     match mode {
         32 => b + f * opacity,
@@ -2535,5 +2578,89 @@ mod blend_alpha_tests {
         assert!(near(o, [0.2, 0.3, 0.4, 0.05]), "{o:?}");
         let b = blend_ex(&fg, &bg, None, 21, 0.0, 4, [0.0, 0.0, 1.0, 1.0]).px[0];
         assert!(near(b, [0.9, 0.9, 0.9, 1.0]), "{b:?}");
+    }
+}
+
+#[cfg(test)]
+mod blend_grey_tests {
+    use super::{BlendSet, blend_grey};
+    use crate::measured::{COMPILED_8_BIT, COMPILED_16_BIT, FORMAT_8_BIT, FORMAT_16_BIT, STEPS_8, STEPS_16};
+    use crate::tex::{Grey, Grey16, GreyIn, GreyOut, Steps};
+
+    type Bits = Option<(bool, Vec<u32>, u32, u32)>;
+
+    fn bits(r: Option<GreyOut>) -> Bits {
+        r.map(|r| match r {
+            GreyOut::F(g, a) => (false, g.px.iter().map(|x| x.to_bits()).collect(), 0, a.to_bits()),
+            GreyOut::Q(g) => (true, g.px.iter().map(|&k| u32::from(k)).collect(), g.div.to_bits(), g.alpha.to_bits()),
+        })
+    }
+
+    /// Without a mask or crop every pixel has the same weight and alpha, and the blend goes a run of pixels at a time: the
+    /// same image, bit for bit, as pixel by pixel (forced by a crop that leaves every pixel in).
+    #[test]
+    fn a_blend_without_mask_or_crop_is_the_blend_pixel_by_pixel() {
+        let (w, h) = (37, 19);
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let floats: Vec<f32> =
+            (0..w * h).map(|k| if k % 5 == 0 { (next() % 65536) as f32 / 65535.0 } else { (next() % 1400) as f32 / 1000.0 - 0.2 }).collect();
+        let floats2: Vec<f32> = (0..w * h).map(|_| (next() % 1000) as f32 / 999.0).collect();
+        let (f1, f2) = (Grey { w, h, px: floats }, Grey { w, h, px: floats2 });
+        let q = |div: f32, alpha: f32, px: Vec<u16>| Grey16 { w, h, px, div, alpha };
+        let q16 = q(STEPS_16 as f32, 1.0, (0..w * h).map(|_| (next() % 65536) as u16).collect());
+        let q16_clear = q(STEPS_16 as f32, 0.0, (0..w * h).map(|_| (next() % 65536) as u16).collect());
+        let q8 = q(STEPS_8 as f32, 1.0, (0..w * h).map(|_| (next() % 256) as u16).collect());
+        let pairs = [
+            (GreyIn::F(&f1, 1.0), GreyIn::F(&f2, 1.0)),
+            (GreyIn::Q(&q16), GreyIn::Q(&q8)),
+            (GreyIn::F(&f1, 0.0), GreyIn::Q(&q16)),
+            (GreyIn::Q(&q16_clear), GreyIn::F(&f2, 0.0)),
+            (GreyIn::Q(&q8), GreyIn::Q(&q16_clear)),
+        ];
+        let mut steps: Vec<Option<Steps>> = vec![None];
+        for fmt in [FORMAT_8_BIT, FORMAT_16_BIT, COMPILED_8_BIT, COMPILED_16_BIT] {
+            let div = if matches!(fmt, FORMAT_8_BIT | COMPILED_8_BIT) { STEPS_8 as f32 } else { STEPS_16 as f32 };
+            for read_rounding in [false, true] {
+                steps.push(Some(Steps { read_rounding, fmt, div }));
+            }
+        }
+        let mut seen = [0usize; 3];
+        for mode in (0..=21).chain(32..=36) {
+            for alpha_mode in 0..=4 {
+                for opacity in [1.0, 0.37, -2.0, 0.5, 1e30, 0.0, f32::INFINITY, f32::NAN] {
+                    for st in &steps {
+                        for (fg, bg) in pairs {
+                            let set = BlendSet { mode, opacity, alpha_mode, crop: [0.0, 0.0, 1.0, 1.0] };
+                            let all = BlendSet { crop: [-1.0, -1.0, 2.0, 2.0], ..set };
+                            let (got, want) = (bits(blend_grey(fg, bg, None, set, st.as_ref())), bits(blend_grey(fg, bg, None, all, st.as_ref())));
+                            assert!(got == want, "mode {mode} alpha mode {alpha_mode} opacity {opacity} steps {st:?}");
+                            seen[match got {
+                                None => 0,
+                                Some((false, ..)) => 1,
+                                Some((true, ..)) => 2,
+                            }] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // none, in floats, in steps
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+        // no pixels: opaque, whatever the alphas
+        let (e, e16) = (Grey { w: 0, h: 0, px: Vec::new() }, Grey16 { w: 0, h: 0, px: Vec::new(), div: STEPS_16 as f32, alpha: 0.0 });
+        for st in &steps {
+            for alpha_mode in 0..=4 {
+                let set = BlendSet { mode: 21, opacity: 0.5, alpha_mode, crop: [0.0, 0.0, 1.0, 1.0] };
+                let all = BlendSet { crop: [-1.0, -1.0, 2.0, 2.0], ..set };
+                let (fg, bg) = (GreyIn::F(&e, 0.0), GreyIn::Q(&e16));
+                assert!(bits(blend_grey(fg, bg, None, set, st.as_ref())) == bits(blend_grey(fg, bg, None, all, st.as_ref())), "no pixels, {st:?}");
+            }
+        }
     }
 }

@@ -818,6 +818,22 @@ impl GreyIn<'_> {
         [v, v, v, self.alpha()]
     }
 
+    /// Pixels `start..start + out.len()` (counted row by row) into `out`, as [`Texels::texel`] gives them.
+    #[inline]
+    pub fn texels_into(&self, start: usize, out: &mut [f32]) {
+        let end = start + out.len();
+        match self {
+            GreyIn::F(g, _) => match g.px.get(start..end) {
+                Some(s) => out.copy_from_slice(s),
+                None => out.iter_mut().zip(start..).for_each(|(o, i)| *o = g.px_at(i)),
+            },
+            GreyIn::Q(g) => match g.px.get(start..end) {
+                Some(s) => out.iter_mut().zip(s).for_each(|(o, &k)| *o = f32::from(k) / g.div),
+                None => out.iter_mut().zip(start..).for_each(|(o, i)| *o = g.texel(i)),
+            },
+        }
+    }
+
     /// As floats (a new image when held in steps).
     pub fn floats(&self) -> std::borrow::Cow<'_, Grey> {
         match self {
@@ -870,6 +886,26 @@ impl Steps {
             return Some(if self.read_rounding { crate::ops::read_rounded_16bit_step(v) } else { crate::ops::compiled_16bit_step(v) });
         }
         self.step_through_format(v)
+    }
+
+    /// [`Steps::step`] of each of `vs` into `out`; `false` when one is no whole step (`out` then partly set).
+    #[inline]
+    pub(crate) fn steps_into(&self, vs: &[f32], out: &mut [u16]) -> bool {
+        if self.fmt == crate::measured::COMPILED_16_BIT {
+            if self.read_rounding {
+                out.iter_mut().zip(vs).for_each(|(o, &v)| *o = crate::ops::read_rounded_16bit_step(v));
+            } else {
+                out.iter_mut().zip(vs).for_each(|(o, &v)| *o = crate::ops::compiled_16bit_step(v));
+            }
+            return true;
+        }
+        for (o, &v) in out.iter_mut().zip(vs) {
+            match self.step_through_format(v) {
+                Some(q) => *o = q,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// [`Steps::step`] for any format: the value through it, and the step it lands on exactly, if any.
@@ -943,6 +979,48 @@ pub(crate) fn fill_grey(w: usize, h: usize, pixel: impl Fn(usize) -> (f32, f32) 
         flags.fetch_or(local, Relaxed);
     });
     let a = alpha()?;
+    Some(GreyOut::F(Grey { w, h, px }, a))
+}
+
+/// [`fill_grey`] for pixels that all have the alpha `alpha`, their values made a run at a time: `values(i, out)` sets
+/// `out` to the values of pixels `i..i + out.len()`. The same image as `fill_grey` with `pixel(i)` = (value `i`, `alpha`).
+pub(crate) fn fill_grey_one_alpha(
+    w: usize,
+    h: usize,
+    alpha: f32,
+    values: impl Fn(usize, &mut [f32]) + Sync,
+    steps: Option<&Steps>,
+) -> Option<GreyOut> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// How many values are stepped together.
+    const RUN: usize = 256;
+    // as `fill_grey` finds the alpha from those of the pixels, no pixel counting as opaque
+    let a = match alpha.to_bits() {
+        _ if w * h == 0 => 1.0,
+        ONE_BITS => 1.0,
+        ZERO_BITS => 0.0,
+        _ => return None,
+    };
+    if let Some(st) = steps {
+        let off = AtomicBool::new(false);
+        let mut px = vec![0u16; w * h];
+        par_rows(&mut px, w, |start, chunk| {
+            let mut vs = [0.0f32; RUN];
+            for (k, out) in (0..).zip(chunk.chunks_mut(RUN)) {
+                let Some(vs) = vs.get_mut(..out.len()) else { return };
+                values(start + k * RUN, vs);
+                if !st.steps_into(vs, out) {
+                    off.store(true, Relaxed);
+                    return;
+                }
+            }
+        });
+        if !off.load(Relaxed) {
+            return Some(GreyOut::Q(Grey16 { w, h, px, div: st.div, alpha: a }));
+        }
+    }
+    let mut px = vec![0.0f32; w * h];
+    par_rows(&mut px, w, |start, chunk| values(start, chunk));
     Some(GreyOut::F(Grey { w, h, px }, a))
 }
 
