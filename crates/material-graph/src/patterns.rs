@@ -250,6 +250,8 @@ struct Walk<'a> {
     tree_depth: u32,
     /// reduced copies of the images, by image and level
     mips: BTreeMap<(usize, u32), Option<Arc<Tex>>>,
+    /// what of them isn't zero ([`support`]), by image and level
+    supports: BTreeMap<(usize, u32), [i64; 4]>,
     /// what the CPU canvas has yet to take, in order ([`Walk::flush`])
     pending: Vec<CpuStamp<'a>>,
 }
@@ -561,12 +563,24 @@ impl<'a> Walk<'a> {
             Some((_, mip)) => StampImage::Mip(mip.clone()),
             None => StampImage::Input(t),
         });
+        // (for the CPU canvas)
+        let support = match (&image, &self.target) {
+            (Some(t), Target::Cpu(_)) => {
+                let color = self.color;
+                *self
+                    .supports
+                    .entry((image_index as usize, image_mip.as_ref().map_or(0, |(level, _)| *level)))
+                    .or_insert_with(|| support(t.tex(), color))
+            }
+            _ => [i64::MIN, i64::MIN, i64::MAX, i64::MAX],
+        };
         let stamp = |reach| CpuStamp {
             reach,
             centre: [cx, cy],
             half_size: [hw, hh],
             rotation: [sn, cs],
             image,
+            support,
             filter,
             pattern,
             variation,
@@ -646,6 +660,29 @@ enum StampImage<'a> {
     Mip(Arc<Tex>),
 }
 
+impl StampImage<'_> {
+    fn tex(&self) -> &Tex {
+        match self {
+            StampImage::Input(t) => t,
+            StampImage::Mip(t) => t,
+        }
+    }
+}
+
+/// The box (x0, y0, x1, y1) of the texels of `t` that aren't +0, in what a stamp reads of them: every channel in colour,
+/// else the first alone (-0 and NaN aren't +0). Empty (x0 > x1) when they all are: a read of +0 texels alone, or of none,
+/// gives +0 (`a + (b - a) w` of zeros is +0 whatever the weight), so outside the box a stamp's read is known.
+fn support(t: &Tex, color: bool) -> [i64; 4] {
+    let lit = |p: &[f32; 4]| if color { p.iter().any(|c| c.to_bits() != 0) } else { p[0].to_bits() != 0 };
+    let mut b = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    for (y, row) in t.px.chunks(t.w.max(1)).enumerate() {
+        if let (Some(x0), Some(x1)) = (row.iter().position(lit), row.iter().rposition(lit)) {
+            b = [b[0].min(x0 as i64), b[1].min(y as i64), b[2].max(x1 as i64), b[3].max(y as i64)];
+        }
+    }
+    b
+}
+
 /// Where a CPU stamp lands, in the order its pixels take it.
 enum Reach {
     /// pixel columns x0..=x1 by rows y0..=y1 (x0, y0, x1, y1), each wrapped onto the canvas
@@ -720,6 +757,8 @@ struct CpuStamp<'a> {
     /// sine and cosine of minus the rotation
     rotation: [f32; 2],
     image: Option<StampImage<'a>>,
+    /// what of the image isn't zero ([`support`])
+    support: [i64; 4],
     filter: i32,
     pattern: i32,
     variation: f32,
@@ -738,14 +777,11 @@ impl CpuStamp<'_> {
     }
 
     /// What the instance shows at a point of its box, which spans -1 to 1 along both axes; none outside.
-    #[inline]
+    #[inline(always)]
     fn sample_local(&self, lx: f32, ly: f32) -> Option<[f32; 4]> {
         match &self.image {
             Some(t) if in_box(lx, ly) => {
-                let t = match t {
-                    StampImage::Input(t) => *t,
-                    StampImage::Mip(t) => t.as_ref(),
-                };
+                let t = t.tex();
                 let (iu, iv) = ((lx + 1.0) * 0.5, (ly + 1.0) * 0.5);
                 if self.filter >= 2 {
                     let p = t.px_at(
@@ -803,9 +839,18 @@ impl CpuStamp<'_> {
                         run_where(columns, |c| ly(c) <= 1.0),
                     ];
                     let (first, end) = runs.iter().fold((0, columns.len()), |(a, b), r| (a.max(r.start), b.min(r.end)));
-                    for c in columns.get(first..end).unwrap_or_default() {
+                    let shown = columns.get(first..end).unwrap_or_default();
+                    // an image shows what a read of zeros gives away from what of it isn't zero: only the columns between read it
+                    let (read, blank) = self.reading(shown, &lx, &ly);
+                    for c in shown.get(..read.start).unwrap_or_default() {
+                        put(start + c.at, blank);
+                    }
+                    for c in shown.get(read.clone()).unwrap_or_default() {
                         let Some(a) = self.sample_local(lx(c), ly(c)) else { continue };
                         put(start + c.at, a);
+                    }
+                    for c in shown.get(read.end..).unwrap_or_default() {
+                        put(start + c.at, blank);
                     }
                 }
             }
@@ -828,6 +873,38 @@ impl CpuStamp<'_> {
                 }
             }
         }
+    }
+}
+
+impl CpuStamp<'_> {
+    /// The columns of `shown`, a row's run of them in the box (where `lx` and `ly` are in -1..1), whose read of the image may
+    /// take a texel of its [`support`], and what the read gives on the others; a pattern's: all of them.
+    #[inline]
+    fn reading(&self, shown: &[Column], lx: &impl Fn(&Column) -> f32, ly: &impl Fn(&Column) -> f32) -> (std::ops::Range<usize>, [f32; 4]) {
+        let blank = if self.color { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+        let Some(t) = self.image.as_ref().map(StampImage::tex) else { return (0..shown.len(), blank) };
+        let [x0, y0, x1, y1] = self.support;
+        let nearest = self.filter >= 2;
+        // the first and last texel a read at `l` takes along an axis of `n`, as `sample_local` works them out: both move one
+        // way along a row as `l` does, so each side of the box holds on a run of columns that starts or ends the row
+        let texels = |l: f32, n: usize| {
+            let a = (l + 1.0) * 0.5;
+            if nearest {
+                let k = ((a * n as f32) as usize).min(n.saturating_sub(1)) as i64;
+                (k, k)
+            } else {
+                let i = crate::atomic::stepped_texel(a, n);
+                (i, i + 1)
+            }
+        };
+        let runs = [
+            run_where(shown, |c| texels(lx(c), t.w).1 >= x0),
+            run_where(shown, |c| texels(lx(c), t.w).0 <= x1),
+            run_where(shown, |c| texels(ly(c), t.h).1 >= y0),
+            run_where(shown, |c| texels(ly(c), t.h).0 <= y1),
+        ];
+        let (first, end) = runs.iter().fold((0, shown.len()), |(a, b), r| (a.max(r.start), b.min(r.end)));
+        (if first < end { first..end } else { 0..0 }, blank)
     }
 }
 
@@ -1236,6 +1313,7 @@ fn walk_program<'a>(
         state: FnState::default(),
         progs: BTreeMap::new(),
         mips: BTreeMap::new(),
+        supports: BTreeMap::new(),
         pending: Vec::new(),
         seed: seed.wrapping_add(ctx.seed),
         rng: None,
@@ -1530,6 +1608,40 @@ mod tests {
         render(g.subgraphs.get("p").unwrap(), &ctx, 0, images, None, Frame::default()).unwrap()
     }
 
+    /// [`run_images`] in colour or not.
+    fn run_images_in(quadrant: &str, images: &[&Tex], size: usize, color: bool) -> Tex {
+        let text = format!(
+            "size {size}\nsubgraph p\nmeta kind \"patterns\"\nnode 1 {quadrant}\nnode 2 pp_out in=@1\nend\nnode 1 color r=0 g=0 b=0\noutput o 1\n"
+        );
+        let g = Graph::parse(&text).unwrap_or_else(|e| panic!("{e}"));
+        let ctx = Context { lib: &g.subgraphs, size: [size, size], graph_inputs: &BTreeMap::new(), seed: 0, graph: None };
+        render(g.subgraphs.get("p").unwrap(), &ctx, 0, images, None, Frame { color, ..Frame::default() }).unwrap()
+    }
+
+    /// A stamp reads of its image only what may not be zero ([`support`]), of the level it reads: an image drawn from its
+    /// pyramid gives what that level drawn whole does, in grey and in colour (here zeros in the first channel aren't all).
+    #[test]
+    fn an_image_drawn_from_its_pyramid_skips_the_zeros_of_that_level() {
+        let mut img = Tex::solid(64, 64, [0.0; 4]);
+        for y in 8..24 {
+            for x in 36..52 {
+                img.set_px(y * 64 + x, if x < 44 { [0.0, 0.6, 0.3, 1.0] } else { [0.7, 0.2, 0.0, 1.0] });
+            }
+        }
+        let bits = |t: &Tex| t.px.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for size in [8, 16, 32] {
+            let level = mip_level(64.0 / size as f32);
+            let mip = mip_of(&img, level).unwrap();
+            for color in [false, true] {
+                let drawn = run_images_in("pp_quadrant pattern=0 draws=1 image=1 image_filter=0", &[&img], size, color);
+                let whole = run_images_in("pp_quadrant pattern=0 draws=1 image=1 image_filter=1", &[&mip], size, color);
+                assert_eq!(bits(&drawn), bits(&whole), "{size} pixels, colour {color}");
+                let lit = drawn.px.iter().filter(|p| p[0] > 0.0).count();
+                assert!(lit > 0 && lit < size * size, "{size} pixels, colour {color}: {lit} lit");
+            }
+        }
+    }
+
     #[test]
     fn an_image_index_past_the_inputs_draws_the_last() {
         let (a, b) = (Tex::solid(2, 2, [0.25, 0.25, 0.25, 1.0]), Tex::solid(2, 2, [0.5, 0.5, 0.5, 1.0]));
@@ -1624,6 +1736,39 @@ mod tests {
         }
     }
 
+    /// The bits of a `w` x `h` canvas `stamps` were drawn on by `draw_stamps` and one by one. `odd`: some of the canvas
+    /// is a value a draw of zeros changes (NaN, -0, infinite, out of 0..1), so the draws that read nothing count too.
+    fn drawn_both_ways(w: usize, h: usize, color: bool, odd: bool, stamps: &[CpuStamp<'_>]) -> (Vec<u32>, Vec<u32>) {
+        let at = |u: f32, v: f32, plain: f32| {
+            let k = ((u * w as f32) as usize * 31 + (v * h as f32) as usize * 17) % 11;
+            match k {
+                0 if odd => f32::NAN,
+                1 if odd => -0.0,
+                2 if odd => 1.5,
+                3 if odd => -0.25,
+                4 if odd => f32::INFINITY,
+                _ => plain,
+            }
+        };
+        let blank = || {
+            if color {
+                Canvas::Rgba(Tex::from_fn(w, h, |u, v| [at(u, v, u * 0.3), v * 0.2, at(v, u, 0.1), at(u, u, 0.5)]))
+            } else {
+                Canvas::Grey(crate::tex::Grey::from_fn(w, h, |u, v| at(u, v, u * v)), 1.0)
+            }
+        };
+        let (mut banded, mut one_by_one) = (blank(), blank());
+        draw_stamps(&mut banded, stamps, None);
+        draw_one_by_one(&mut one_by_one, stamps);
+        let bits = |c: Canvas| -> Vec<u32> {
+            match c {
+                Canvas::Rgba(t) => t.px.iter().flatten().map(|v| v.to_bits()).collect(),
+                Canvas::Grey(t, _) => t.px.iter().map(|v| v.to_bits()).collect(),
+            }
+        };
+        (bits(banded), bits(one_by_one))
+    }
+
     #[test]
     fn wrapped_stamps_draw_the_bits_they_drew_one_pixel_at_a_time() {
         let mut seed = 0x9E3779B97F4A7C15u64;
@@ -1633,12 +1778,41 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 40) as f32 / (1u64 << 24) as f32
         };
-        let images: Vec<Tex> = [(7, 5), (1, 1), (16, 16), (3, 9)]
+        let mut images: Vec<Tex> = [(7, 5), (1, 1), (16, 16), (3, 9)]
             .iter()
             .enumerate()
             .map(|(k, &(w, h))| Tex::from_fn(w, h, |u, v| [u, v, math::sin(u * 13.0 + v * 7.0 + k as f32) * 0.5 + 0.5, 1.0 - u * v]))
             .collect();
-        for round in 0..400 {
+        // and mostly zero ones, which a stamp reads only near what isn't (`support`): a block, a NaN alone, none, the
+        // edges, -0, a first channel of zeros with the rest not, one zero pixel
+        let sparse = |w: usize, h: usize, lit: &dyn Fn(usize, usize) -> Option<[f32; 4]>| {
+            let mut t = Tex::solid(w, h, [0.0; 4]);
+            for y in 0..h {
+                for x in 0..w {
+                    t.set_px(y * w + x, lit(x, y).unwrap_or([0.0; 4]));
+                }
+            }
+            t
+        };
+        images.extend([
+            sparse(12, 10, &|x, y| ((4..8).contains(&x) && (3..6).contains(&y)).then_some([0.25 * x as f32, 0.5, 0.1 * y as f32, 0.75])),
+            sparse(9, 6, &|x, y| (x == 3 && y == 2).then_some([f32::NAN; 4])),
+            sparse(8, 8, &|_, _| None),
+            sparse(10, 7, &|x, y| (x == 0 || y == 6 || (x == 9 && y == 0)).then_some([0.5, 0.25, 1.0, 1.0])),
+            sparse(6, 6, &|x, y| ((1..3).contains(&x) && y == 4).then_some([-0.0, 0.0, -0.0, 0.0])),
+            sparse(7, 7, &|x, y| Some(if x == 5 && (2..4).contains(&y) { [0.8, 0.0, 0.0, 1.0] } else { [0.0, 0.3, 0.0, 1.0] })),
+            sparse(1, 1, &|_, _| None),
+            sparse(13, 4, &|x, y| (x == 12 && y == 3).then_some([1.0, 1.0, 1.0, 1.0])),
+            sparse(11, 9, &|x, y| (x == 0 && y == 8).then_some([0.9, 0.4, 0.2, 1.0])),
+            sparse(9, 11, &|x, y| (x == 8 && y == 0).then_some([0.9, 0.4, 0.2, 1.0])),
+            sparse(10, 10, &|x, y| (x == 0 && y == 0).then_some([0.6, 0.6, 0.6, 0.6])),
+            sparse(16, 3, &|x, y| (x == 2 && y == 1).then_some([0.3, 0.0, 0.0, 0.5])),
+            // zero only at the start of a row: a wide box wrapping round puts zeros and reads on the same pixels
+            sparse(16, 4, &|x, _| (x >= 1).then_some([0.4, 0.7, 0.2, 0.8])),
+            sparse(32, 2, &|x, y| (x >= 3 && y == 1).then_some([0.9, 0.1, 0.5, 0.6])),
+        ]);
+        let mut used = vec![0usize; images.len()];
+        for round in 0..1600 {
             let (w, h) = (1 + (next() * 70.0) as usize, 1 + (next() * 70.0) as usize);
             let (cw, ch) = (w as i64, h as i64);
             let color = next() < 0.5;
@@ -1657,13 +1831,17 @@ mod tests {
                         (((c + a.min(b)) * n as f32).floor() as i64, ((c + a.max(b)) * n as f32).ceil() as i64)
                     };
                     let ((x0, x1), (y0, y1)) = (reach(cx, cw, next(), next()), reach(cy, ch, next(), next()));
-                    let image = (next() < 0.7).then(|| StampImage::Input(&images[(next() * images.len() as f32) as usize % images.len()]));
+                    let image = (next() < 0.7).then(|| (next() * images.len() as f32) as usize % images.len());
+                    if let Some(k) = image {
+                        used[k] += 1;
+                    }
                     CpuStamp {
                         reach: Reach::Wrapped([x0, y0, x1, y1]),
                         centre: [cx, cy],
                         half_size: [hw, hh],
                         rotation: [sn, cs],
-                        image,
+                        support: image.map_or([i64::MIN, i64::MIN, i64::MAX, i64::MAX], |k| support(&images[k], color)),
+                        image: image.map(|k| StampImage::Input(&images[k])),
                         filter: (next() * 3.0) as i32,
                         pattern: (next() * 18.0) as i32,
                         variation: next(),
@@ -1673,24 +1851,131 @@ mod tests {
                     }
                 })
                 .collect();
-            let blank = || {
-                if color {
-                    Canvas::Rgba(Tex::from_fn(w, h, |u, v| [u * 0.3, v * 0.2, 0.1, 0.5]))
-                } else {
-                    Canvas::Grey(crate::tex::Grey::from_fn(w, h, |u, v| u * v), 1.0)
-                }
-            };
-            let (mut banded, mut one_by_one) = (blank(), blank());
-            draw_stamps(&mut banded, &stamps, None);
-            draw_one_by_one(&mut one_by_one, &stamps);
-            let bits = |c: Canvas| -> Vec<u32> {
-                match c {
-                    Canvas::Rgba(t) => t.px.iter().flatten().map(|v| v.to_bits()).collect(),
-                    Canvas::Grey(t, _) => t.px.iter().map(|v| v.to_bits()).collect(),
-                }
-            };
-            assert_eq!(bits(banded), bits(one_by_one), "round {round}: {w}x{h}, colour {color}, {n} stamps");
+            let (banded, one_by_one) = drawn_both_ways(w, h, color, round % 2 == 1, &stamps);
+            assert_eq!(banded, one_by_one, "round {round}: {w}x{h}, colour {color}, {n} stamps");
         }
+        assert!(used.iter().all(|&n| n > 100), "every image drawn: {used:?}");
+    }
+
+    /// Stamps placed on pixel centres, unturned, half turned or turned a quarter, read their images exactly at texel edges
+    /// and at the box's edge (-1 and 1), the reads that decide which texels a column takes: drawn as one by one.
+    #[test]
+    fn stamps_on_pixel_centres_draw_the_bits_they_drew_one_pixel_at_a_time() {
+        let lit = |w: usize, h: usize, at: &[(usize, usize)]| {
+            let mut t = Tex::solid(w, h, [0.0; 4]);
+            for &(x, y) in at {
+                t.set_px(y * w + x, [0.75, 0.5, 0.25, 1.0]);
+            }
+            t
+        };
+        let images = [
+            lit(2, 2, &[(1, 1)]),
+            lit(2, 2, &[(0, 0)]),
+            lit(4, 4, &[(3, 0)]),
+            lit(4, 4, &[(0, 3)]),
+            lit(8, 4, &[(7, 3), (0, 0)]),
+            lit(4, 8, &[(2, 7)]),
+            lit(1, 1, &[(0, 0)]),
+            // zero in the first column alone: the box wider than the canvas below puts a zero at x -1 and reads at x 7,
+            // the same pixel
+            lit(16, 4, &(1..16).flat_map(|x| (0..4).map(move |y| (x, y))).collect::<Vec<_>>()),
+        ];
+        let mut drawn = 0;
+        for image in &images {
+            for rotation in [[0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]] {
+                for (cx, cy) in [(0.5, 0.5), (0.25, 0.75), (0.0, 0.0), (0.9375, 0.0625), (0.53125, 0.5)] {
+                    for (hw, hh) in [(0.125f32, 0.125f32), (0.25, 0.125), (-0.1875, 0.25), (0.5, -0.5), (0.0625, 0.375), (0.625, 0.25)] {
+                        for (filter, color, keep_larger) in [(0, false, true), (1, true, false), (2, false, false), (2, true, true), (1, false, true)]
+                        {
+                            let (w, h) = (8i64, 8i64);
+                            let reach = |c: f32, r: f32, n: i64| {
+                                (((c - r.abs()) * n as f32).floor() as i64 - 1, ((c + r.abs()) * n as f32).ceil() as i64 + 1)
+                            };
+                            let ((x0, x1), (y0, y1)) = (reach(cx, hw.abs().max(hh.abs()), w), reach(cy, hw.abs().max(hh.abs()), h));
+                            let stamps = [CpuStamp {
+                                reach: Reach::Wrapped([x0, y0, x1, y1]),
+                                centre: [cx, cy],
+                                half_size: [hw, hh],
+                                rotation,
+                                image: Some(StampImage::Input(image)),
+                                support: support(image, color),
+                                filter,
+                                pattern: 0,
+                                variation: 0.0,
+                                brightness: [1.0, 0.5, 1.0, 1.0],
+                                keep_larger,
+                                color,
+                            }];
+                            for odd in [false, true] {
+                                let (banded, one_by_one) = drawn_both_ways(8, 8, color, odd, &stamps);
+                                assert_eq!(
+                                    banded, one_by_one,
+                                    "{}x{} image, rotation {rotation:?}, centre {cx} {cy}, half {hw} {hh}, filter {filter}, odd {odd}",
+                                    image.w, image.h
+                                );
+                            }
+                            drawn += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(drawn, 8 * 4 * 5 * 6 * 5);
+    }
+
+    /// Each stamp carries the [`support`] of the image it reads, of the pyramid level it reads and in the colour it draws:
+    /// two images, one of them at three levels, in grey and in colour.
+    #[test]
+    fn a_stamp_carries_the_support_of_what_it_reads() {
+        let lit = |w: usize, h: usize, at: &[(usize, [f32; 4])]| {
+            let mut t = Tex::solid(w, h, [0.0; 4]);
+            for &(i, p) in at {
+                t.set_px(i, p);
+            }
+            t
+        };
+        // a first channel of zero in one pixel, so grey and colour differ at every level
+        let a = lit(64, 64, &[(20 * 64 + 40, [0.0, 1.0, 0.0, 1.0]), (30 * 64 + 50, [1.0; 4])]);
+        let b = lit(32, 16, &[(3 * 32 + 5, [0.5, 0.0, 0.0, 0.0])]);
+        let text = "size 32\nsubgraph p\nmeta kind \"patterns\"\nnode 1 pp_quadrant pattern=0 draws=1 image=1 image_index=0\nnode 2 pp_quadrant pattern=0 draws=1 image=1 image_index=1 q0=@1\nnode 3 pp_quadrant pattern=0 draws=1 image=1 image_index=0 q0=@2 q3=@1\nnode 4 pp_out in=@3\nend\nnode 1 color r=0 g=0 b=0\noutput o 1\n";
+        let g = Graph::parse(text).unwrap_or_else(|e| panic!("{e}"));
+        let program = g.subgraphs.get("p").unwrap();
+        let ctx = Context { lib: &g.subgraphs, size: [32, 32], graph_inputs: &BTreeMap::new(), seed: 0, graph: None };
+        let images = [&a, &b];
+        for color in [false, true] {
+            let canvas = Canvas::Rgba(Tex::solid(32, 32, [0.0; 4]));
+            let walk = walk_program(program, &ctx, 0, &images, Target::Cpu(canvas), Frame { color, ..Frame::default() }).unwrap();
+            let mut read = std::collections::BTreeSet::new();
+            for s in &walk.pending {
+                let Some(t) = s.image.as_ref().map(StampImage::tex) else { continue };
+                assert_eq!(s.support, support(t, color), "{}x{} read, colour {color}", t.w, t.h);
+                read.insert((t.w, t.h));
+            }
+            assert_eq!(read.len(), 4, "colour {color}: {read:?}");
+        }
+    }
+
+    /// What of an image a stamp may read anything but +0 from: its first channel in grey, every channel in colour, -0
+    /// and NaN not zero, none at all an empty box.
+    #[test]
+    fn an_images_support_is_the_box_of_what_isnt_zero() {
+        let t = |w: usize, h: usize, px: &[(usize, [f32; 4])]| {
+            let mut t = Tex::solid(w, h, [0.0; 4]);
+            for &(i, p) in px {
+                t.set_px(i, p);
+            }
+            t
+        };
+        let empty = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        assert_eq!(support(&t(4, 3, &[]), false), empty);
+        assert_eq!(support(&t(4, 3, &[]), true), empty);
+        assert_eq!(support(&t(4, 3, &[(5, [1.0, 0.0, 0.0, 0.0]), (11, [2.0; 4])]), false), [1, 1, 3, 2]);
+        assert_eq!(support(&t(4, 3, &[(6, [-0.0, 0.0, 0.0, 0.0])]), false), [2, 1, 2, 1]);
+        assert_eq!(support(&t(4, 3, &[(0, [f32::NAN, 0.0, 0.0, 0.0])]), false), [0, 0, 0, 0]);
+        assert_eq!(support(&t(4, 3, &[(0, [0.0, 0.0, 0.0, 1.0]), (7, [0.5, 0.0, 0.0, 0.0])]), false), [3, 1, 3, 1]);
+        assert_eq!(support(&t(4, 3, &[(0, [0.0, 0.0, 0.0, 1.0]), (7, [0.5, 0.0, 0.0, 0.0])]), true), [0, 0, 3, 1]);
+        assert_eq!(support(&t(4, 3, &[(8, [0.0, -0.0, 0.0, 0.0])]), true), [0, 2, 0, 2]);
+        assert_eq!(support(&t(4, 3, &[(8, [0.0, -0.0, 0.0, 0.0])]), false), empty);
     }
 }
 

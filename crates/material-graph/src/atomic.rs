@@ -1091,6 +1091,13 @@ pub(crate) fn sample_stepped_bordered_as<P: Pixel>(t: &Tex, u: f32, v: f32, take
     stepped_lerp(at(i, j), at(i1, j), at(i, j1), at(i1, j1), fx, fy)
 }
 
+/// The first of the two texels a stepped bilinear read at `a` takes along an axis of `n` (the pixel [`stepped_weights`] starts
+/// from).
+#[inline]
+pub(crate) fn stepped_texel(a: f32, n: usize) -> i64 {
+    stepped_axis(a, n).0
+}
+
 /// The top-left pixel a stepped bilinear read at (`u`, `v`) starts from, and its weights across and down.
 #[inline(always)]
 fn stepped_weights<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> (i64, i64, f32, f32) {
