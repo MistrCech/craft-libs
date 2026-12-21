@@ -1316,12 +1316,14 @@ fn prof(name: &str) -> Option<crate::profile::Span> {
 
 fn transposed<P: Pixel>(t: &Image<P>) -> Image<P> {
     let mut px = vec![P::NONE; t.px.len()];
-    // whole result rows (input columns) to each thread
+    // whole result rows (input columns) to each thread: the runs start on a row
     let h = t.h.max(1);
     crate::par::for_each_run_mut(&mut px, h * 16, |start, chunk| {
-        for (i, d) in chunk.iter_mut().enumerate() {
-            let k = start + i;
-            *d = t.px_at((k % h) * t.w + k / h);
+        for (r, line) in chunk.chunks_mut(h).enumerate() {
+            let col = start / h + r;
+            for (y, d) in line.iter_mut().enumerate() {
+                *d = t.px_at(y * t.w + col);
+            }
         }
     });
     Image { w: t.h, h: t.w, px }
@@ -1383,21 +1385,42 @@ fn lerp_rows<P: Pixel>(a: P, b: P, k: f32) -> P {
 /// half-width `r` (at most the pixel itself when `r` is 0.5).
 fn line_blur_direct<P: Pixel>(t: &Image<P>, slope: f32, r: f32, tx: bool, ty: bool) -> Image<P> {
     let (w, h) = (t.w as i64, t.h as i64);
-    let row = |y: i64| if ty { y.rem_euclid(h) } else { y.clamp(0, h - 1) };
-    let col = |x: i64| if tx { x.rem_euclid(w) } else { x.clamp(0, w - 1) };
-    let read = |x: i64, y: i64, off: f64| {
-        let (i, k) = shear_lerp(y as f64 + off);
-        let x = col(x);
-        lerp_rows(t.px_at((row(i) * w + x) as usize), t.px_at((row(i + 1) * w + x) as usize), k)
+    // inside the image a row or column is itself: `rem_euclid`'s division only past an edge
+    let row = |y: i64| {
+        if (0..h).contains(&y) {
+            y
+        } else if ty {
+            y.rem_euclid(h)
+        } else {
+            y.clamp(0, h - 1)
+        }
+    };
+    let col = |x: i64| {
+        if (0..w).contains(&x) {
+            x
+        } else if tx {
+            x.rem_euclid(w)
+        } else {
+            x.clamp(0, w - 1)
+        }
     };
     let side = (r - 0.5).max(0.0);
     let mut out = t.clone();
     crate::tex::par_rows(&mut out.px, t.w, |start, chunk| {
-        for (i, d) in chunk.iter_mut().enumerate() {
-            let k = (start + i) as i64;
-            let (x, y) = (k % w, k / w);
-            let (l, m, n) = (read(x - 1, y, -f64::from(slope)), t.px_at(k as usize), read(x + 1, y, f64::from(slope)));
-            *d = m.zip(l.zip(n, |l, n| l + n), |m, ln| (m + side * ln) / (2.0 * r));
+        // the runs start on a row; each row reads the same two rows to either side, at the same weights
+        for (j, line) in chunk.chunks_mut(t.w.max(1)).enumerate() {
+            let y = (start / t.w.max(1) + j) as i64;
+            let (il, kl) = shear_lerp(y as f64 + -f64::from(slope));
+            let (ir, kr) = shear_lerp(y as f64 + f64::from(slope));
+            let (l0, l1, r0, r1) = (row(il) * w, row(il + 1) * w, row(ir) * w, row(ir + 1) * w);
+            for (x, d) in line.iter_mut().enumerate() {
+                let x = x as i64;
+                let (xl, xr) = (col(x - 1), col(x + 1));
+                let l = lerp_rows(t.px_at((l0 + xl) as usize), t.px_at((l1 + xl) as usize), kl);
+                let n = lerp_rows(t.px_at((r0 + xr) as usize), t.px_at((r1 + xr) as usize), kr);
+                let m = t.px_at((y * w + x) as usize);
+                *d = m.zip(l.zip(n, |l, n| l + n), |m, ln| (m + side * ln) / (2.0 * r));
+            }
         }
     });
     out
@@ -1413,54 +1436,122 @@ fn line_blur_sheared<P: Pixel>(t: &Image<P>, slope: f32, r: f32, tx: bool, ty: b
     let shift = |x: i64| (x as f64 + 0.5 - w as f64 / 2.0) * slope;
     // rows past the image's top and bottom hold what shears out of it, when the rows don't repeat
     let extra = if ty { 0 } else { (slope.abs() * (w as f64 / 2.0 + pad as f64 + r64)) as i64 + 3 };
-    let row = |y: i64| if ty { y.rem_euclid(h) } else { y.clamp(0, h - 1) };
+    // inside the image a row is itself: `rem_euclid`'s division only past an edge
+    let row = |y: i64| {
+        if (0..h).contains(&y) {
+            y
+        } else if ty {
+            y.rem_euclid(h)
+        } else {
+            y.clamp(0, h - 1)
+        }
+    };
     let rows = (h + 2 * extra) as usize;
     let span = (w + 2 * pad) as usize;
     if rows > MAX_SHEARED_SIDE || span > MAX_SHEARED_SIDE {
         return None;
     }
+    // each column of the sheared image: the image's column it reads, its shift, and where the shift is exact in a sum
+    // with a row, the row and weight it reads at as an offset from the row
+    let columns: Vec<(i64, f64, ExactStep)> = (0..span as i64)
+        .map(|k| {
+            let at = k - pad;
+            let x = if tx { at } else { at.clamp(0, w - 1) };
+            let s = shift(x);
+            (x.rem_euclid(w), s, sums_exactly(s).then(|| shear_lerp(s)))
+        })
+        .collect();
+    let ch = P::CH;
+    // the box around column `x` of the sheared image ends at `x + pad + 0.5 ± r`: where those sums are exact and stay
+    // inside the row, each end is its column plus a step and fraction of its own
+    let ends = (sums_exactly(r64) && w > 0)
+        .then(|| {
+            let (hi, lo) = (shear_offset(0.5 + r64, pad), shear_offset(0.5 - r64, pad));
+            // (a guard: with `pad` as it is the ends never leave the row)
+            let inside = lo.0 >= 0 && hi.0 + w - 1 < span as i64;
+            inside.then_some((hi, lo))
+        })
+        .flatten();
     // the sheared image, averaged along its rows; columns `0..w` of it are kept
     let blurred: Vec<Vec<P>> = crate::tex::par_map(rows, |ry| {
         let y = ry as i64 - extra;
-        let mut cum = vec![[0.0f64; 4]; span + 1];
-        for k in 0..span {
-            let at = k as i64 - pad;
-            let x = if tx { at } else { at.clamp(0, w - 1) };
-            let (i, f) = shear_lerp(y as f64 + shift(x));
-            let cx = x.rem_euclid(w);
+        // the running sums of the row, `ch` channels to a position
+        let mut cum = vec![0.0f64; (span + 1) * ch];
+        for (k, &(cx, s, exact)) in columns.iter().enumerate() {
+            let (i, f) = match exact {
+                Some((i, f)) => (y + i, f),
+                None => shear_lerp(y as f64 + s),
+            };
             let p = lerp_rows(t.px_at((row(i) * w + cx) as usize), t.px_at((row(i + 1) * w + cx) as usize), f);
-            let before = get(&cum, k);
-            if let Some(next) = cum.get_mut(k + 1) {
-                *next = std::array::from_fn(|c| get(&before, c) + f64::from(p.ch(c)));
+            for c in 0..ch {
+                let before = get(&cum, k * ch + c);
+                if let Some(next) = cum.get_mut((k + 1) * ch + c) {
+                    *next = before + f64::from(p.ch(c));
+                }
             }
         }
-        // the integral of the row, a stepped function, up to a position inside it
-        let integral = |x: f64, c: usize| {
+        // where a position falls in the row, a stepped function: the step and how far into it
+        let step = |x: f64| {
             let x = x.clamp(0.0, span as f64);
             let i = (x.floor() as usize).min(span.saturating_sub(1));
-            let (a, b) = (get(&get(&cum, i), c), get(&get(&cum, i + 1), c));
-            a + (b - a) * (x - i as f64)
+            (i, x - i as f64)
         };
-        (0..t.w)
-            .map(|x| {
-                let centre = (x as i64 + pad) as f64 + 0.5;
-                P::from_ch(|c| ((integral(centre + r64, c) - integral(centre - r64, c)) / (2.0 * r64)) as f32)
-            })
-            .collect()
+        // the integral of the row up to that position
+        let integral = |(i, f): (usize, f64), c: usize| {
+            let (a, b) = (get(&cum, i * ch + c), get(&cum, (i + 1) * ch + c));
+            a + (b - a) * f
+        };
+        let box_at = |hi: (usize, f64), lo: (usize, f64)| P::from_ch(|c| ((integral(hi, c) - integral(lo, c)) / (2.0 * r64)) as f32);
+        match &ends {
+            // the ends of every box, each its column plus the same offset
+            Some(((oh, fh), (ol, fl))) => (0..t.w as i64).map(|x| box_at(((x + oh) as usize, *fh), ((x + ol) as usize, *fl))).collect(),
+            None => (0..t.w)
+                .map(|x| {
+                    let centre = (x as i64 + pad) as f64 + 0.5;
+                    box_at(step(centre + r64), step(centre - r64))
+                })
+                .collect(),
+        }
     });
     let mut out = t.clone();
+    // each column's row offset and weight back, where exact (as above)
+    let back: Vec<(f64, ExactStep)> = (0..w).map(|x| (shift(x), sums_exactly(shift(x)).then(|| shear_lerp(-shift(x))))).collect();
     crate::tex::par_rows(&mut out.px, t.w, |start, chunk| {
-        for (i, d) in chunk.iter_mut().enumerate() {
-            let k = (start + i) as i64;
-            let (x, y) = (k % w, k / w);
-            let (j, f) = shear_lerp(y as f64 - shift(x));
-            let at = |q: i64| if ty { q.rem_euclid(h) as usize } else { (q + extra).clamp(0, rows as i64 - 1) as usize };
-            let read = |row: usize| blurred.get(row).and_then(|r| r.get(x as usize).copied()).unwrap_or(P::NONE);
-            *d = lerp_rows(read(at(j)), read(at(j + 1)), f);
+        // the runs start on a row
+        for (j, line) in chunk.chunks_mut(t.w.max(1)).enumerate() {
+            let y = (start / t.w.max(1) + j) as i64;
+            for ((x, d), &(s, exact)) in line.iter_mut().enumerate().zip(&back) {
+                let (j, f) = match exact {
+                    Some((j, f)) => (y + j, f),
+                    None => shear_lerp(y as f64 - s),
+                };
+                let at = |q: i64| {
+                    if ty { (if (0..h).contains(&q) { q } else { q.rem_euclid(h) }) as usize } else { (q + extra).clamp(0, rows as i64 - 1) as usize }
+                };
+                let read = |row: usize| blurred.get(row).and_then(|r| r.get(x).copied()).unwrap_or(P::NONE);
+                *d = lerp_rows(read(at(j)), read(at(j + 1)), f);
+            }
         }
     });
     Some(out)
 }
+
+/// The row offset and weight a shift reads at, where it sums exactly with every row (see [`sums_exactly`]).
+type ExactStep = Option<(i64, f32)>;
+
+/// `pad + o` as a whole step and the fraction past it.
+fn shear_offset(o: f64, pad: i64) -> (i64, f64) {
+    let i = o.floor();
+    (i as i64 + pad, o - i)
+}
+
+/// Whether `y + s` is exact for every whole `y` below 2^22 in size: then `floor(y + s) = y + floor(s)` and the fraction
+/// is `s`'s own. A multiple of 2^-28 below 2^22 in size sums with such a `y` within 51 bits.
+fn sums_exactly(s: f64) -> bool {
+    s.abs() < EXACT_SUM_LIMIT && (s * EXACT_SUM_STEPS).fract() == 0.0
+}
+const EXACT_SUM_LIMIT: f64 = (1u64 << 22) as f64;
+const EXACT_SUM_STEPS: f64 = (1u64 << 28) as f64;
 
 /// The longest side of the sheared image a line blur works on: a line far longer than the image (a huge intensity) is
 /// refused instead of taking memory without end (a guard, not measured).
@@ -2613,5 +2704,212 @@ mod doubling_tests {
             }
         }
         assert_eq!(cases, 7 * 6 * 4 * 6);
+    }
+}
+
+#[cfg(test)]
+mod line_blur_rows_tests {
+    use super::*;
+
+    // The line blurs as they were, each pixel working out its own row, column, shift and weights: the reference.
+    fn transposed_reference<P: Pixel>(t: &Image<P>) -> Image<P> {
+        let mut px = vec![P::NONE; t.px.len()];
+        let h = t.h.max(1);
+        crate::par::for_each_run_mut(&mut px, h * 16, |start, chunk| {
+            for (i, d) in chunk.iter_mut().enumerate() {
+                let k = start + i;
+                *d = t.px_at((k % h) * t.w + k / h);
+            }
+        });
+        Image { w: t.h, h: t.w, px }
+    }
+
+    fn direct_reference<P: Pixel>(t: &Image<P>, slope: f32, r: f32, tx: bool, ty: bool) -> Image<P> {
+        let (w, h) = (t.w as i64, t.h as i64);
+        let row = |y: i64| if ty { y.rem_euclid(h) } else { y.clamp(0, h - 1) };
+        let col = |x: i64| if tx { x.rem_euclid(w) } else { x.clamp(0, w - 1) };
+        let read = |x: i64, y: i64, off: f64| {
+            let (i, k) = shear_lerp(y as f64 + off);
+            let x = col(x);
+            lerp_rows(t.px_at((row(i) * w + x) as usize), t.px_at((row(i + 1) * w + x) as usize), k)
+        };
+        let side = (r - 0.5).max(0.0);
+        let mut out = t.clone();
+        crate::tex::par_rows(&mut out.px, t.w, |start, chunk| {
+            for (i, d) in chunk.iter_mut().enumerate() {
+                let k = (start + i) as i64;
+                let (x, y) = (k % w, k / w);
+                let (l, m, n) = (read(x - 1, y, -f64::from(slope)), t.px_at(k as usize), read(x + 1, y, f64::from(slope)));
+                *d = m.zip(l.zip(n, |l, n| l + n), |m, ln| (m + side * ln) / (2.0 * r));
+            }
+        });
+        out
+    }
+
+    fn sheared_reference<P: Pixel>(t: &Image<P>, slope: f32, r: f32, tx: bool, ty: bool) -> Option<Image<P>> {
+        let (w, h) = (t.w as i64, t.h as i64);
+        let (r64, slope) = (f64::from(r), f64::from(slope));
+        let pad = r64.ceil() as i64 + 2;
+        let shift = |x: i64| (x as f64 + 0.5 - w as f64 / 2.0) * slope;
+        // rows past the image's top and bottom hold what shears out of it, when the rows don't repeat
+        let extra = if ty { 0 } else { (slope.abs() * (w as f64 / 2.0 + pad as f64 + r64)) as i64 + 3 };
+        let row = |y: i64| if ty { y.rem_euclid(h) } else { y.clamp(0, h - 1) };
+        let rows = (h + 2 * extra) as usize;
+        let span = (w + 2 * pad) as usize;
+        if rows > MAX_SHEARED_SIDE || span > MAX_SHEARED_SIDE {
+            return None;
+        }
+        // the sheared image, averaged along its rows; columns `0..w` of it are kept
+        let blurred: Vec<Vec<P>> = crate::tex::par_map(rows, |ry| {
+            let y = ry as i64 - extra;
+            let mut cum = vec![[0.0f64; 4]; span + 1];
+            for k in 0..span {
+                let at = k as i64 - pad;
+                let x = if tx { at } else { at.clamp(0, w - 1) };
+                let (i, f) = shear_lerp(y as f64 + shift(x));
+                let cx = x.rem_euclid(w);
+                let p = lerp_rows(t.px_at((row(i) * w + cx) as usize), t.px_at((row(i + 1) * w + cx) as usize), f);
+                let before = get(&cum, k);
+                if let Some(next) = cum.get_mut(k + 1) {
+                    *next = std::array::from_fn(|c| get(&before, c) + f64::from(p.ch(c)));
+                }
+            }
+            // the integral of the row, a stepped function, up to a position inside it
+            let integral = |x: f64, c: usize| {
+                let x = x.clamp(0.0, span as f64);
+                let i = (x.floor() as usize).min(span.saturating_sub(1));
+                let (a, b) = (get(&get(&cum, i), c), get(&get(&cum, i + 1), c));
+                a + (b - a) * (x - i as f64)
+            };
+            (0..t.w)
+                .map(|x| {
+                    let centre = (x as i64 + pad) as f64 + 0.5;
+                    P::from_ch(|c| ((integral(centre + r64, c) - integral(centre - r64, c)) / (2.0 * r64)) as f32)
+                })
+                .collect()
+        });
+        let mut out = t.clone();
+        crate::tex::par_rows(&mut out.px, t.w, |start, chunk| {
+            for (i, d) in chunk.iter_mut().enumerate() {
+                let k = (start + i) as i64;
+                let (x, y) = (k % w, k / w);
+                let (j, f) = shear_lerp(y as f64 - shift(x));
+                let at = |q: i64| if ty { q.rem_euclid(h) as usize } else { (q + extra).clamp(0, rows as i64 - 1) as usize };
+                let read = |row: usize| blurred.get(row).and_then(|r| r.get(x as usize).copied()).unwrap_or(P::NONE);
+                *d = lerp_rows(read(at(j)), read(at(j + 1)), f);
+            }
+        });
+        Some(out)
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    /// An image of `w` x `h` with values in 0..1, and with `odd` some NaN, infinities, -0 and values past 0..1. The values
+    /// are products, with bits finer than one grid: on a grid `a + (b - a)` is always `b`, and a lerp at weight 1 reads as
+    /// the next row's at weight 0.
+    fn image<P: Pixel>(w: usize, h: usize, rng: &mut Rng, odd: bool) -> Image<P> {
+        let values: Vec<f32> = (0..w * h * P::CH)
+            .map(|_| match rng.below(if odd { 11 } else { 1 }) {
+                1 => f32::NAN,
+                2 => -0.0,
+                3 => f32::INFINITY,
+                4 => 1.5,
+                5 => -0.25,
+                _ => rng.unit() * rng.unit(),
+            })
+            .collect();
+        let px = (0..w * h).map(|i| P::from_ch(|c| values[i * P::CH + c])).collect();
+        Image { w, h, px }
+    }
+
+    /// The bits of each channel, every NaN as one: which NaN a sum of two gives is the compiler's choice of operand
+    /// order, not the program's (Rust leaves NaN bits open).
+    fn bits<P: Pixel>(t: &Image<P>) -> Vec<u32> {
+        t.px.iter().flat_map(|p| (0..P::CH).map(move |c| if p.ch(c).is_nan() { f32::NAN.to_bits() } else { p.ch(c).to_bits() })).collect()
+    }
+
+    fn same<P: Pixel>(rng: &mut Rng, rounds: usize) -> [usize; 2] {
+        // slopes whose shifts sum with a row exactly and ones that don't (the tiny ones), with ties and odd widths
+        let slopes = [1.0f32, -1.0, 0.5, -0.25, 0.37, -0.61, 0.999_999_9, 1.000_000_1, 2.5, -7.0, 1e-5, -3e-9, 1.2e-7];
+        // boxes as the line blurs give them, and ones that don't sum exactly with a column (the tiny one)
+        let radii = [1.5f32, 2.0, 4.313_351_6, 16.447_304, 1.886_561, 7.75, 0.3, 1e-9];
+        let mut counted = [0, 0];
+        for round in 0..rounds {
+            let (w, h) = (1 + rng.below(37) as usize, 1 + rng.below(29) as usize);
+            let (tx, ty) = (rng.below(2) == 0, rng.below(2) == 0);
+            let t: Image<P> = image(w, h, rng, round % 3 == 2);
+            let slope = if rng.below(2) == 0 { slopes[rng.below(slopes.len() as u64) as usize] } else { rng.unit() * 4.0 - 2.0 };
+            let r = if rng.below(2) == 0 { radii[rng.below(radii.len() as u64) as usize] } else { 1.5 + rng.unit() * 20.0 };
+            if let (Some(a), Some(b)) = (sheared_reference(&t, slope, r, tx, ty), line_blur_sheared(&t, slope, r, tx, ty)) {
+                assert_eq!(bits(&a), bits(&b), "sheared {w}x{h} slope {slope} r {r} tx {tx} ty {ty}");
+                counted[0] += 1;
+            }
+            let near = [0.5f32, 1.0, 1.499_999_9, 1.341_174_2][rng.below(4) as usize];
+            let r = if rng.below(2) == 0 { near } else { 0.5 + rng.unit() };
+            assert_eq!(
+                bits(&direct_reference(&t, slope, r, tx, ty)),
+                bits(&line_blur_direct(&t, slope, r, tx, ty)),
+                "direct {w}x{h} slope {slope} r {r} tx {tx} ty {ty}"
+            );
+            assert_eq!(bits(&transposed_reference(&t)), bits(&transposed(&t)), "transposed {w}x{h}");
+            counted[1] += 1;
+        }
+        counted
+    }
+
+    /// Row by row, with what each row and each column shares worked out once, a line blur draws the bits it drew one
+    /// pixel at a time: grey, grey with alpha and colour, every edge mode, shifts that sum exactly and ones that don't.
+    #[test]
+    fn line_blurs_by_rows_draw_the_bits_they_drew_one_pixel_at_a_time() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let counts = [same::<f32>(&mut rng, 1200), same::<[f32; 2]>(&mut rng, 1200), same::<[f32; 4]>(&mut rng, 600)];
+        for [sheared, direct] in counts {
+            assert!(sheared > 300 && direct > 300, "{sheared} {direct}");
+        }
+    }
+
+    /// The large images the graphs blur: 1024 square at 45 degrees, repeating and not, and a wide one. And a tall one
+    /// whose shifts are too fine to sum with its far rows exactly (there `y + s` rounds to `y`).
+    #[test]
+    fn large_line_blurs_by_rows_draw_the_same_bits() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for (w, h, slope, r, tx, ty) in [
+            (1024, 1024, 1.0f32, 4.813_351_6f32, true, true),
+            (1024, 1024, -1.0, 16.947_304, true, false),
+            (700, 300, 0.37, 6.2, false, true),
+            (3, 20_000, 3e-13, 1.5, true, true),
+        ] {
+            let t: Image<[f32; 2]> = image(w, h, &mut rng, false);
+            assert_eq!(
+                bits(&sheared_reference(&t, slope, r, tx, ty).unwrap()),
+                bits(&line_blur_sheared(&t, slope, r, tx, ty).unwrap()),
+                "{w}x{h} {slope} {r}"
+            );
+            assert_eq!(bits(&direct_reference(&t, slope * 0.8, 1.3, tx, ty)), bits(&line_blur_direct(&t, slope * 0.8, 1.3, tx, ty)));
+            assert_eq!(bits(&transposed_reference(&t)), bits(&transposed(&t)));
+        }
+    }
+
+    #[test]
+    fn a_sum_is_exact_below_the_limit_and_on_the_steps() {
+        assert!(sums_exactly(0.0) && sums_exactly(-511.5) && sums_exactly(f64::from(4.313_351_6f32)) && sums_exactly(1.0 / (1u64 << 28) as f64));
+        assert!(
+            !sums_exactly(1.0 / (1u64 << 29) as f64) && !sums_exactly(f64::NAN) && !sums_exactly(f64::INFINITY) && !sums_exactly((1u64 << 22) as f64)
+        );
+        assert!(sums_exactly(((1u64 << 22) - 1) as f64) && !sums_exactly(0.1));
     }
 }
