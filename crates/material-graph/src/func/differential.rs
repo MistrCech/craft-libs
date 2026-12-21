@@ -318,6 +318,21 @@ fn rows_of_straight_functions_match_one_by_one() {
     assert!(wide > rounds / 8 && through > rounds / 40, "ran {ran}, rows together {wide}, through a sequence {through}");
 }
 
+/// Differences and quotients of single numbers both ways round, which random functions seldom run in rows: rows of
+/// pixels give what each pixel gets one by one, in double and in single precision.
+#[test]
+fn rows_of_scalar_differences_match_one_by_one() {
+    let tex = Tex::from_fn(4, 4, |u, v| [u, v, u * v, 1.0]);
+    let images: Vec<(&str, &Tex)> = vec![("in", &tex)];
+    let src = "node 2 f_float v=1.5\nnode 3 f_pos\nnode 4 f_swizzle a=@3 mask=\"x\"\nnode 5 f_sample_gray a=@3\n\
+               node 6 f_sub a=@4 b=@5\nnode 7 f_sub a=@2 b=@6\nnode 8 f_div_large a=@7 b=@4\nnode 9 f_div_large a=@5 b=@8\n\
+               node 10 f_sub a=@9 b=@2\nnode 1 f_out in=@10";
+    for meta in ["", "meta float32 \"1\"\n"] {
+        let (compiled, ran, wide) = check(&format!("{meta}{src}"), &BTreeMap::new(), &images, &BTreeMap::new());
+        assert!(compiled && ran && wide > 0, "compiled {compiled}, ran {ran}, rows together {wide}");
+    }
+}
+
 /// A sum of terms where each term sets variables from the sum before it, reading that sum twice: each node runs once.
 fn doubling(terms: usize) -> String {
     let mut s = String::from("node 2 f_float v=1\nnode 3 f_set a=@2 name=\"v\"\n");

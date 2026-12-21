@@ -154,13 +154,60 @@ fn row(s: &[f64], i: u32) -> [f64; WIDE] {
     s.get(at..at + WIDE).and_then(|r| r.try_into().ok()).unwrap_or([0.0; WIDE])
 }
 
-/// Slot `i` of the wide slots at the first `m` pixels set to `r`'s, as [`Flat::run`] puts them.
+/// Slot `i` of the wide slots at the first `m` pixels set to `r`'s, as [`Flat::run`] puts them (rounded to single
+/// precision with `SINGLE`).
 #[inline(always)]
-fn put_row(s: &mut [f64], i: u32, r: &[f64; WIDE], m: usize, single: bool) {
+fn put_row<const SINGLE: bool>(s: &mut [f64], i: u32, r: &[f64; WIDE], m: usize) {
     let at = i as usize * WIDE;
     if let Some(d) = s.get_mut(at..at + m) {
         for (o, &x) in d.iter_mut().zip(r) {
-            *o = if single { f64::from(x as f32) } else { x };
+            *o = held::<SINGLE>(x);
+        }
+    }
+}
+
+/// A value as a slot holds it: rounded to single precision with `SINGLE`.
+#[inline(always)]
+fn held<const SINGLE: bool>(x: f64) -> f64 {
+    if SINGLE { f64::from(x as f32) } else { x }
+}
+
+/// Slot `i` at the first `m` pixels set to `f` of `x` there, as [`put_row`] puts it: without a row in between.
+#[inline(always)]
+fn put1<const SINGLE: bool>(s: &mut [f64], i: u32, m: usize, x: &[f64; WIDE], f: impl Fn(f64) -> f64) {
+    let at = i as usize * WIDE;
+    if let Some(d) = s.get_mut(at..at + m) {
+        for (o, &x) in d.iter_mut().zip(x) {
+            *o = held::<SINGLE>(f(x));
+        }
+    }
+}
+
+/// Slot `i` at the first `m` pixels set to `f` of `x` and `y` there, as [`put_row`] puts it: without a row in between.
+#[inline(always)]
+fn put2<const SINGLE: bool>(s: &mut [f64], i: u32, m: usize, (x, y): (&[f64; WIDE], &[f64; WIDE]), f: impl Fn(f64, f64) -> f64) {
+    let at = i as usize * WIDE;
+    if let Some(d) = s.get_mut(at..at + m) {
+        for ((o, &x), &y) in d.iter_mut().zip(x).zip(y) {
+            *o = held::<SINGLE>(f(x, y));
+        }
+    }
+}
+
+/// Slot `i` at the first `m` pixels set to `f` of `x`, `y` and `z` there, as [`put_row`] puts it: without a row in
+/// between.
+#[inline(always)]
+fn put3<const SINGLE: bool>(
+    s: &mut [f64],
+    i: u32,
+    m: usize,
+    (x, y, z): (&[f64; WIDE], &[f64; WIDE], &[f64; WIDE]),
+    f: impl Fn(f64, f64, f64) -> f64,
+) {
+    let at = i as usize * WIDE;
+    if let Some(d) = s.get_mut(at..at + m) {
+        for (((o, &x), &y), &z) in d.iter_mut().zip(x).zip(y).zip(z) {
+            *o = held::<SINGLE>(f(x, y, z));
         }
     }
 }
@@ -171,83 +218,49 @@ fn lane_row(s: &[f64], a: Src, k: u32) -> [f64; WIDE] {
     row(s, if a.one { a.at } else { a.at + k })
 }
 
-/// `f` of `x` at the first `m` pixels.
-#[inline(always)]
-fn map1(m: usize, x: &[f64; WIDE], f: impl Fn(f64) -> f64) -> [f64; WIDE] {
-    let mut r = [0.0; WIDE];
-    for (o, &x) in r.iter_mut().zip(x).take(m) {
-        *o = f(x);
-    }
-    r
-}
-
-/// `f` of `x` and `y` at the first `m` pixels.
-#[inline(always)]
-fn map2(m: usize, x: &[f64; WIDE], y: &[f64; WIDE], f: impl Fn(f64, f64) -> f64) -> [f64; WIDE] {
-    let mut r = [0.0; WIDE];
-    for ((o, &x), &y) in r.iter_mut().zip(x).zip(y).take(m) {
-        *o = f(x, y);
-    }
-    r
-}
-
-/// `f` of `x`, `y` and `z` at the first `m` pixels.
-#[inline(always)]
-fn map3(m: usize, x: &[f64; WIDE], y: &[f64; WIDE], z: &[f64; WIDE], f: impl Fn(f64, f64, f64) -> f64) -> [f64; WIDE] {
-    let mut r = [0.0; WIDE];
-    for (((o, &x), &y), &z) in r.iter_mut().zip(x).zip(y).zip(z).take(m) {
-        *o = f(x, y, z);
-    }
-    r
-}
-
 /// One operation of [`Flat::run`] at each of the pixels `pos` together, among the wide slots `s`.
-fn wide_op(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv, single: bool) {
+fn wide_op<const SINGLE: bool>(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv) {
     let m = pos.len();
     match *op {
-        FOp::Add { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p + q)), m, single),
-        FOp::Sub { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p - q)), m, single),
-        FOp::Mul { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p * q)), m, single),
-        FOp::DivLarge { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(div_large(p, q))), m, single),
-        FOp::Min { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p.min(q))), m, single),
-        FOp::Max { d, a, b } => put_row(s, d, &map2(m, &row(s, a), &row(s, b), |p, q| clean(p.max(q))), m, single),
+        FOp::Add { d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| clean(p + q)),
+        FOp::Sub { d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| clean(p - q)),
+        FOp::Mul { d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| clean(p * q)),
+        FOp::DivLarge { d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| clean(div_large(p, q))),
+        FOp::Min { d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| clean(p.min(q))),
+        FOp::Max { d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| clean(p.max(q))),
         FOp::Bin { op, d, a, b, n } => {
             for k in 0..u32::from(n) {
-                let r = map2(m, &lane_row(s, a, k), &lane_row(s, b, k), |p, q| clean(bin_lane(op, p, q)));
-                put_row(s, d + k, &r, m, single);
+                put2::<SINGLE>(s, d + k, m, (&lane_row(s, a, k), &lane_row(s, b, k)), |p, q| clean(bin_lane(op, p, q)));
             }
         }
         FOp::Un { op, d, a, n } => {
             for k in 0..u32::from(n) {
-                let r = map1(m, &row(s, a + k), |x| clean(un_lane(op, x)));
-                put_row(s, d + k, &r, m, single);
+                put1::<SINGLE>(s, d + k, m, &row(s, a + k), |x| clean(un_lane(op, x)));
             }
         }
         FOp::Lerp { d, a, b, t, n } => {
             for k in 0..u32::from(n) {
-                let r = map3(m, &lane_row(s, a, k), &lane_row(s, b, k), &lane_row(s, t, k), |p, q, t| clean(p + (q - p) * t));
-                put_row(s, d + k, &r, m, single);
+                put3::<SINGLE>(s, d + k, m, (&lane_row(s, a, k), &lane_row(s, b, k), &lane_row(s, t, k)), |p, q, t| clean(p + (q - p) * t));
             }
         }
         FOp::Clamp { d, a, lo, hi, n } => {
             for k in 0..u32::from(n) {
-                let r = map3(m, &lane_row(s, a, k), &lane_row(s, lo, k), &lane_row(s, hi, k), |x, l, h| clean(x.max(l.min(h)).min(l.max(h))));
-                put_row(s, d + k, &r, m, single);
+                put3::<SINGLE>(s, d + k, m, (&lane_row(s, a, k), &lane_row(s, lo, k), &lane_row(s, hi, k)), |x, l, h| {
+                    clean(x.max(l.min(h)).min(l.max(h)))
+                });
             }
         }
         FOp::Smooth { d, e0, e1, x, n } => {
             for k in 0..u32::from(n) {
-                let r = map3(m, &lane_row(s, e0, k), &lane_row(s, e1, k), &lane_row(s, x, k), |lo, hi, v| {
+                put3::<SINGLE>(s, d + k, m, (&lane_row(s, e0, k), &lane_row(s, e1, k), &lane_row(s, x, k)), |lo, hi, v| {
                     let t = if (hi - lo).abs() < 1e-12 { if v < lo { 0.0 } else { 1.0 } } else { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) };
                     t * t * (3.0 - 2.0 * t)
                 });
-                put_row(s, d + k, &r, m, single);
             }
         }
         FOp::Gather { d, from, n } => {
             for (k, i) in (0..).zip(from).take(n.into()) {
-                let r = row(s, i);
-                put_row(s, d + k, &r, m, single);
+                put_row::<SINGLE>(s, d + k, &row(s, i), m);
             }
         }
         FOp::Sample { d, at, image, filter, grey } => {
@@ -257,7 +270,7 @@ fn wide_op(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv, single: bool)
                 Some((_, t)) => sample_image_row(*t, (&us, &vs), m, filter, grey),
             };
             for (k, r) in (0..).zip(&out).take(if grey { 1 } else { 4 }) {
-                put_row(s, d + k, r, m, single);
+                put_row::<SINGLE>(s, d + k, r, m);
             }
         }
         FOp::Pos { d } => {
@@ -265,8 +278,8 @@ fn wide_op(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &FnEnv, single: bool)
             for ((x, y), p) in x.iter_mut().zip(y.iter_mut()).zip(pos) {
                 (*x, *y) = (p[0], p[1]);
             }
-            put_row(s, d, &x, m, single);
-            put_row(s, d + 1, &y, m, single);
+            put_row::<SINGLE>(s, d, &x, m);
+            put_row::<SINGLE>(s, d + 1, &y, m);
         }
     }
 }
@@ -741,7 +754,11 @@ impl Flat {
         };
         for (first, chunk) in (0..).step_by(WIDE).zip(pos.chunks(WIDE)) {
             for op in ops {
-                wide_op(op, s, chunk, env, single);
+                if single {
+                    wide_op::<true>(op, s, chunk, env);
+                } else {
+                    wide_op::<false>(op, s, chunk, env);
+                }
             }
             for k in 0..chunk.len() {
                 let mut v = [0.0; 4];
