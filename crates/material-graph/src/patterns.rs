@@ -973,6 +973,9 @@ pub fn mip_of<P: crate::tex::Pixel>(t: &crate::tex::Image<P>, level: u32) -> Opt
     }
     // each level is the 2x2 mean of the one before, rounded half up to a 16-bit step
     let half = |t: &crate::tex::Image<P>| {
+        if t.w >= 2 && t.h >= 2 && t.w.is_multiple_of(2) && t.h.is_multiple_of(2) {
+            return halved_read_rounded(t);
+        }
         let mut m = crate::ops::resize_to(t, (t.w / 2).max(1), (t.h / 2).max(1));
         crate::ops::round_to_16bit_read(&mut m);
         m
@@ -982,6 +985,33 @@ pub fn mip_of<P: crate::tex::Pixel>(t: &crate::tex::Image<P>, level: u32) -> Opt
         m = half(&m);
     }
     Some(m)
+}
+
+/// The 2x2 mean of an image of even sizes, each value rounded half up to a 16-bit step: what
+/// [`crate::ops::resize_to`] half the size and [`crate::ops::round_to_16bit_read`] give, the same sums in the same order,
+/// a row at a time and in one pass.
+fn halved_read_rounded<P: crate::tex::Pixel>(t: &crate::tex::Image<P>) -> crate::tex::Image<P> {
+    let (w, h) = (t.w / 2, t.h / 2);
+    let inv = 1.0 / 4.0f32;
+    crate::tex::Image::from_rows_with(
+        w,
+        h,
+        || (),
+        |_, v, us, row| {
+            let y0 = ((v * h as f32) as usize).min(h - 1) * 2;
+            let (top, bottom) = (y0 * t.w, (y0 + 1) * t.w);
+            for (p, &u) in row.iter_mut().zip(us) {
+                let x0 = ((u * w as f32) as usize).min(w - 1) * 2;
+                let at = |i: usize| t.px_at(i);
+                // (each channel's sum in the order `resize_to` adds them: across the top pair, then the bottom one; it starts
+                // from 0, which only makes a sum of four -0 +0, and the rounding makes either +0)
+                let sum = at(top + x0).zip(at(top + x0 + 1), |s, q| s + q).zip(at(bottom + x0), |s, q| s + q).zip(at(bottom + x0 + 1), |s, q| s + q);
+                // (a mean that isn't finite rounds to itself, and the row's values that aren't finite become 0, as in
+                // `resize_to`)
+                *p = sum.each(|s| crate::ops::read_rounded(s * inv));
+            }
+        },
+    )
 }
 
 /// Whether a point in a pattern's local coordinates is in its box. A pixel centre on the line between two boxes belongs to
@@ -1657,7 +1687,56 @@ mod tests {
 
 #[cfg(test)]
 mod mip_tests {
-    use super::mip_level;
+    use super::{mip_level, mip_of};
+    use crate::tex::{Image, Pixel};
+
+    /// The pyramid as it was: each level [`crate::ops::resize_to`] half the size, then rounded as a read.
+    fn mip_by_resize<P: Pixel>(t: &Image<P>, level: u32) -> Option<Image<P>> {
+        let (w, h) = (t.w.checked_shr(level).unwrap_or(0).max(1), t.h.checked_shr(level).unwrap_or(0).max(1));
+        if level == 0 || (w, h) == (t.w, t.h) {
+            return None;
+        }
+        let half = |t: &Image<P>| {
+            let mut m = crate::ops::resize_to(t, (t.w / 2).max(1), (t.h / 2).max(1));
+            crate::ops::round_to_16bit_read(&mut m);
+            m
+        };
+        let mut m = half(t);
+        while (m.w, m.h) != (w, h) {
+            m = half(&m);
+        }
+        Some(m)
+    }
+
+    fn bits<P: Pixel>(m: Option<Image<P>>) -> Option<(usize, usize, Vec<u32>)> {
+        m.map(|m| (m.w, m.h, m.px.iter().flat_map(|p| p.rgba()).map(f32::to_bits).collect()))
+    }
+
+    /// A level halved a row at a time and rounded as it is made is the level resizing and rounding give: even and odd
+    /// sizes, thin ones, every level down to one pixel and past it, values outside 0..1, -0, none and infinite ones,
+    /// grey, grey with alpha and RGBA.
+    #[test]
+    fn a_level_halved_by_rows_is_the_level_resizing_gives() {
+        let value = |i: usize| match i % 31 {
+            2 => -0.0,
+            5 => f32::NAN,
+            9 => f32::INFINITY,
+            13 => 1e30,
+            17 => -3.0,
+            23 => f32::MAX,
+            _ => (i * 7919 % 65536) as f32 / 65535.0 + if i.is_multiple_of(3) { 0.3 / 65535.0 } else { 0.0 },
+        };
+        for (w, h) in [(2, 2), (4, 6), (16, 16), (64, 8), (6, 10), (7, 4), (1, 8), (3, 3), (12, 1), (40, 24)] {
+            let grey = Image { w, h, px: (0..w * h).map(value).collect::<Vec<f32>>() };
+            let pair = Image { w, h, px: (0..w * h).map(|i| [value(i), value(i + 4)]).collect::<Vec<[f32; 2]>>() };
+            let rgba = Image { w, h, px: (0..w * h).map(|i| [value(i), value(i + 1), value(i + 7), value(i + 11)]).collect::<Vec<[f32; 4]>>() };
+            for level in 0..8 {
+                assert!(bits(mip_of(&grey, level)) == bits(mip_by_resize(&grey, level)), "grey {w}x{h} level {level}");
+                assert!(bits(mip_of(&pair, level)) == bits(mip_by_resize(&pair, level)), "grey and alpha {w}x{h} level {level}");
+                assert!(bits(mip_of(&rgba, level)) == bits(mip_by_resize(&rgba, level)), "RGBA {w}x{h} level {level}");
+            }
+        }
+    }
 
     #[test]
     fn the_level_is_the_nearest_whole_one() {
