@@ -1183,6 +1183,9 @@ fn grey_from_rows<S, I: Fn() -> S + Sync, F: Fn(&mut S, usize, f32, &[f32], &mut
 pub(crate) trait Emit<P> {
     type Out;
     fn emit<F: Fn(f32, f32) -> P + Sync>(self, w: usize, h: usize, f: F) -> Self::Out;
+    /// As [`Emit::emit`], `f` filling a row at a time: given the row's v and the row, it puts in each pixel what
+    /// [`Emit::emit`]'s `f` gives there (u from column `x` of `w` being `(x + 0.5) / w`).
+    fn emit_rows<F: Fn(f32, &mut [P]) + Sync>(self, w: usize, h: usize, f: F) -> Self::Out;
 }
 
 /// [`Emit`] into an [`Image`].
@@ -1193,6 +1196,9 @@ impl<P: Pixel> Emit<P> for ToImage {
     fn emit<F: Fn(f32, f32) -> P + Sync>(self, w: usize, h: usize, f: F) -> Image<P> {
         Image::from_fn(w, h, f)
     }
+    fn emit_rows<F: Fn(f32, &mut [P]) + Sync>(self, w: usize, h: usize, f: F) -> Image<P> {
+        Image::from_rows_with(w, h, || (), |_, v, _, row| f(v, row))
+    }
 }
 
 /// [`Emit`] into a grey image of alpha 1, in steps where it can.
@@ -1202,5 +1208,8 @@ impl Emit<f32> for ToSteps<'_> {
     type Out = GreyOut;
     fn emit<F: Fn(f32, f32) -> f32 + Sync>(self, w: usize, h: usize, f: F) -> GreyOut {
         grey_from_fn_with(w, h, || (), |_, u, v| f(u, v), self.0)
+    }
+    fn emit_rows<F: Fn(f32, &mut [f32]) + Sync>(self, w: usize, h: usize, f: F) -> GreyOut {
+        grey_from_rows_with(w, h, || (), |_, v, _, row| f(v, row), self.0)
     }
 }

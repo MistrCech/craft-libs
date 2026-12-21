@@ -769,6 +769,27 @@ pub(crate) fn transform_matrix<P: Pixel, E: crate::tex::Emit<P>>(n: &Node, t: &I
     // with the result's)
     let reduces = math::hypot(scaled[0], scaled[1]).max(math::hypot(scaled[2], scaled[3])) > 1.0;
     let fade = if mip < MIP_AUTOMATIC_TOO && level > 0 && reduces { [0, 0] } else { [w, h] };
+    // no rotation nor shear: a column reads across at the same place in every row and a row down at the same place in
+    // every column (the other axis's term is a zero, whose sign the 0.5 after it drops), so each axis is worked out
+    // once for each column and row instead of for each pixel
+    let by_axis = bilinear && m[1] == 0.0 && m[2] == 0.0;
+    #[cfg(test)]
+    let by_axis = by_axis && !transform_rows_tests::BY_PIXEL.with(std::cell::Cell::get);
+    if by_axis {
+        let cw = w.max(1);
+        let columns: Vec<BilinearAxis> = (0..cw)
+            .map(|c| {
+                let u = (c as f32 + 0.5) / cw as f32;
+                BilinearAxis::of(m[0] * (u - 0.5) + 0.5 + ox, s.w, fade[0], tx)
+            })
+            .collect();
+        return out.emit_rows(w, h, |v, row| {
+            let y = BilinearAxis::of(m[3] * (v - 0.5) + 0.5 + oy, s.h, fade[1], ty);
+            for (p, &x) in row.iter_mut().zip(&columns) {
+                *p = sample_bilinear_from(s, x, y, bg);
+            }
+        });
+    }
     out.emit(w, h, |u, v| {
         let (x, y) = (u - 0.5, v - 0.5);
         let (su, sv) = (m[0] * x + m[2] * y + 0.5 + ox, m[1] * x + m[3] * y + 0.5 + oy);
@@ -946,17 +967,47 @@ fn sample_nearest<P: Pixel>(t: &Image<P>, u: f32, v: f32, tx: bool, ty: bool, bg
 /// over one pixel of the input, or of the result when the input is smaller than the result (measured: at the same size
 /// the edge pixels mix with `bg`, while a 16 pixel wide input enlarged to 512 doesn't fade over a whole input pixel).
 fn sample_bilinear<P: Pixel>(t: &Image<P>, u: f32, v: f32, tx: bool, ty: bool, bg: P, result: [usize; 2]) -> P {
-    let axis = |a: f32, n: usize, out: usize, wrap: bool| -> (f32, f32) {
-        if wrap {
-            return (a, 1.0);
-        }
-        let half = 0.5 / n as f32;
-        (a.clamp(half, 1.0 - half), (a.min(1.0 - a) * n.max(out) as f32 + 0.5).clamp(0.0, 1.0))
-    };
-    let (su, cx) = axis(u, t.w, result[0], tx);
-    let (sv, cy) = axis(v, t.h, result[1], ty);
+    let (su, cx) = bilinear_axis(u, t.w, result[0], tx);
+    let (sv, cy) = bilinear_axis(v, t.h, result[1], ty);
     let c = sample_stepped(t, su, sv);
     let k = cx * cy;
+    bg.zip(c, |bg, c| bg + (c - bg) * k)
+}
+
+/// Where a [`sample_bilinear`] reads along one axis of `n` input pixels for coordinate `a`, and how much of the colour
+/// there it keeps: all where the axis repeats, else less across its edge.
+#[inline(always)]
+fn bilinear_axis(a: f32, n: usize, out: usize, wrap: bool) -> (f32, f32) {
+    if wrap {
+        return (a, 1.0);
+    }
+    let half = 0.5 / n as f32;
+    (a.clamp(half, 1.0 - half), (a.min(1.0 - a) * n.max(out) as f32 + 0.5).clamp(0.0, 1.0))
+}
+
+/// One axis of [`sample_bilinear`] worked out for a whole column or row of the result: the input pixel its read starts
+/// from, its weight and the colour it keeps.
+#[derive(Clone, Copy)]
+struct BilinearAxis {
+    at: i64,
+    weight: f32,
+    keeps: f32,
+}
+
+impl BilinearAxis {
+    #[inline(always)]
+    fn of(a: f32, n: usize, out: usize, wrap: bool) -> BilinearAxis {
+        let (a, keeps) = bilinear_axis(a, n, out, wrap);
+        let (at, weight) = stepped_axis(a, n);
+        BilinearAxis { at, weight, keeps }
+    }
+}
+
+/// [`sample_bilinear`] with each axis worked out before ([`BilinearAxis::of`]): the same bits.
+#[inline(always)]
+fn sample_bilinear_from<P: Pixel>(t: &Image<P>, x: BilinearAxis, y: BilinearAxis, bg: P) -> P {
+    let c = stepped_from(t, x.at, y.at, x.weight, y.weight);
+    let k = x.keeps * y.keeps;
     bg.zip(c, |bg, c| bg + (c - bg) * k)
 }
 
@@ -964,6 +1015,12 @@ fn sample_bilinear<P: Pixel>(t: &Image<P>, u: f32, v: f32, tx: bool, ty: bool, b
 /// nodes hold and how they read"; the rule table `bilinear_read.tsv`.
 pub(crate) fn sample_stepped<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> P {
     let (i, j, fx, fy) = stepped_weights(t, u, v);
+    stepped_from(t, i, j, fx, fy)
+}
+
+/// [`sample_stepped`] from pixel (`i`, `j`) with weights `fx` across and `fy` down, as [`stepped_weights`] gives them.
+#[inline(always)]
+fn stepped_from<P: Pixel>(t: &Image<P>, i: i64, j: i64, fx: f32, fy: f32) -> P {
     // all four pixels inside, as nearly every read is: two runs of two, no wrap to work out for each
     if i >= 0 && j >= 0 && (i as usize) + 1 < t.w && (j as usize) + 1 < t.h {
         let k = j as usize * t.w + i as usize;
@@ -2326,5 +2383,100 @@ mod warp_plan_tests {
         let mut edge = warp(0.05, [1.0, 1.0]);
         edge.nums.insert("tile_y".into(), 0.0);
         assert_eq!(WarpPlanKey::of(&edge, &t), None);
+    }
+}
+
+#[cfg(test)]
+mod transform_rows_tests {
+    use super::*;
+    use crate::measured::{FORMAT_8_BIT, FORMAT_16_BIT};
+    use crate::tex::{GreyOut, Steps, ToImage, ToSteps};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// every read of a transform worked out for each pixel, as before columns and rows had theirs
+        pub(super) static BY_PIXEL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// What `f` gives reading by columns and rows, and reading each pixel.
+    fn both<T>(f: impl Fn() -> T) -> (T, T) {
+        let by_axis = f();
+        BY_PIXEL.with(|b| b.set(true));
+        let by_pixel = f();
+        BY_PIXEL.with(|b| b.set(false));
+        (by_axis, by_pixel)
+    }
+
+    fn grey_bits(o: GreyOut) -> (bool, Vec<u32>, u32) {
+        match o {
+            GreyOut::F(g, a) => (false, g.px.iter().map(|v| v.to_bits()).collect(), a.to_bits()),
+            GreyOut::Q(q) => (true, q.px.iter().map(|&k| u32::from(k)).collect(), q.div.to_bits()),
+        }
+    }
+
+    /// A transform without rotation or shear reading by columns and rows gives what reading each pixel gives: inputs and
+    /// results of several sizes, scales up and down, flips, zero and huge ones, offsets, edges that repeat or fade,
+    /// pyramid levels, RGBA and grey in every way of holding it.
+    #[test]
+    fn a_transform_by_columns_and_rows_is_by_pixels() {
+        let value = |i: usize| match i % 37 {
+            5 => -0.0,
+            11 => 1e30,
+            17 => -3.0,
+            23 => 2.5,
+            _ => ((i * 7919 % 65536) as f32 / 65535.0 * 65535.0).round() / 65535.0,
+        };
+        let inputs = [(16, 16), (7, 5), (1, 1), (3, 64), (64, 3), (40, 24), (2, 2)];
+        let sizes = [[16, 16], [5, 9], [1, 1], [33, 7], [64, 64], [128, 32], [0, 4]];
+        let scales = [1.0, 2.0, 0.5, -1.0, 0.25, 3.7, -0.0, 0.0, 1e-8, 1e8, -17.3, 4.0, 8.0];
+        let shears = [0.0, -0.0, 0.0, 0.3];
+        let offsets = [0.0, 0.13, -0.77, 0.5, 1e7, -0.0];
+        let mips = [31.0, 30.0, 0.0, 2.0, 5.0];
+        let mut steps = vec![None];
+        for fmt in [COMPILED_16_BIT, COMPILED_8_BIT, FORMAT_16_BIT, FORMAT_8_BIT] {
+            let div = if matches!(fmt, COMPILED_8_BIT | FORMAT_8_BIT) { STEPS_8 as f32 } else { STEPS_16 as f32 };
+            steps.extend([false, true].map(|read_rounding| Some(Steps { read_rounding, fmt, div })));
+        }
+        let mut seed = 12345u64;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut by_axis = 0;
+        for case in 0..3000 {
+            let (tw, th) = inputs[pick(inputs.len())];
+            let size = sizes[pick(sizes.len())];
+            let mut n = Node { kind: "transform_matrix".into(), ..Default::default() };
+            let mut set = |k: &str, v: f32| {
+                n.nums.insert(k.into(), v);
+            };
+            let (m00, m11) = (scales[pick(scales.len())], scales[pick(scales.len())]);
+            let (m01, m10) = (shears[pick(shears.len())], shears[pick(shears.len())]);
+            let filter = if pick(4) == 0 { 0.0 } else { 1.0 };
+            for (k, v) in [("m00", m00), ("m01", m01), ("m10", m10), ("m11", m11), ("filter", filter)] {
+                set(k, v);
+            }
+            set("offset_x", offsets[pick(offsets.len())]);
+            set("offset_y", offsets[pick(offsets.len())]);
+            set("tile_x", pick(2) as f32);
+            set("tile_y", pick(2) as f32);
+            set("mip", mips[pick(mips.len())]);
+            let bg = if pick(2) == 0 { [0.0; 4] } else { [0.2, 0.4, 0.6, 0.8] };
+            for (k, v) in [("bg_r", bg[0]), ("bg_g", bg[1]), ("bg_b", bg[2]), ("bg_a", bg[3])] {
+                set(k, v);
+            }
+            by_axis += usize::from(filter > 0.5 && m01 == 0.0 && m10 == 0.0);
+            let rgba = Image { w: tw, h: th, px: (0..tw * th).map(|i| [value(i), value(i + 3), value(i + 9), value(i + 1) * 0.5]).collect() };
+            let grey = Image { w: tw, h: th, px: (0..tw * th).map(value).collect() };
+            let what = format!("case {case}: {tw}x{th} to {size:?}, {:?}", n.nums);
+            let (a, b) = both(|| transform_matrix(&n, &rgba, size, bg, ToImage));
+            assert!((a.w, a.h) == (b.w, b.h) && a.px.iter().flatten().zip(b.px.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()), "{what}");
+            let st = steps[pick(steps.len())];
+            for st in [None, st] {
+                let (a, b) = both(|| grey_bits(transform_matrix(&n, &grey, size, bg[0], ToSteps(st.as_ref()))));
+                assert!(a == b, "{what}, {st:?}");
+            }
+        }
+        assert!(by_axis > 1000, "{by_axis} read by columns and rows");
     }
 }
