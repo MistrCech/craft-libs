@@ -893,17 +893,34 @@ pub(crate) fn sample_stepped_bordered_as<P: Pixel>(t: &Tex, u: f32, v: f32, take
 /// The top-left pixel a stepped bilinear read at (`u`, `v`) starts from, and its weights across and down.
 #[inline(always)]
 fn stepped_weights<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> (i64, i64, f32, f32) {
-    let (x, y) = (f64::from(u) * t.w as f64 - 0.5, f64::from(v) * t.h as f64 - 0.5);
-    let (x0, y0) = (crate::tex::floor64(x), crate::tex::floor64(y));
+    let (i, fx) = stepped_axis(u, t.w);
+    let (j, fy) = stepped_axis(v, t.h);
+    (i, j, fx, fy)
+}
+
+/// [`stepped_weights`] along an axis of `n` pixels: the pixel a read at `a` starts from, and how far past its centre the
+/// read is, rounded half up to a step.
+#[inline(always)]
+fn stepped_axis(a: f32, n: usize) -> (i64, f32) {
+    const _: () = assert!(WEIGHT_STEPS == 256.0);
+    // in half steps from the first centre, and one: 512 (a n - 1/2) + 1, exact (a float's 24 bits times a size and 512).
+    // Its floor `f` gives both at once: the pixel is floor((f - 1) / 512) and the position rounded half up to a step
+    // floor(f / 2), so the weight is that less the steps of the pixels before it (256 when it rounds up to the next one)
+    let y = f64::from(a) * (n as f64 * 512.0) - 255.0;
+    if y.abs() < 9.007_199_254_740_992e15 {
+        let t = y as i64;
+        let f = t - i64::from(t as f64 > y);
+        let i = (f - 1) >> 9;
+        return (i, ((f >> 1) - (i << 8)) as f32 / 256.0);
+    }
+    let x = f64::from(a) * n as f64 - 0.5;
+    let x0 = crate::tex::floor64(x);
     // round() without a libm call: from 0.5 on, adding a half is exact or can't cross an integer, so the floor of it is
     // the rounding; below that (and anything odd) round() itself
-    let step = |f: f64| {
-        let s = f * WEIGHT_STEPS;
-        let r = if (0.5..WEIGHT_STEPS).contains(&s) { crate::tex::floor64(s + 0.5) } else { s.round() };
-        (r / WEIGHT_STEPS) as f32
-    };
+    let s = (x - x0) * WEIGHT_STEPS;
+    let r = if (0.5..WEIGHT_STEPS).contains(&s) { crate::tex::floor64(s + 0.5) } else { s.round() };
     // (an infinite coordinate saturates to the end of the range: the next pixel wraps round, as release builds always did)
-    (x0 as i64, y0 as i64, step(x - x0), step(y - y0))
+    (x0 as i64, (r / WEIGHT_STEPS) as f32)
 }
 
 #[inline(always)]
@@ -1398,6 +1415,43 @@ mod tests {
             let (a, b) = (double_columns(&t, wrap), transposed(&double_rows(&transposed(&t), wrap)));
             assert_eq!((a.w, a.h), (b.w, b.h));
             assert!(a.px.iter().flatten().zip(b.px.iter().flatten()).all(|(p, q)| p.to_bits() == q.to_bits()));
+        }
+    }
+
+    #[test]
+    fn stepped_axis_is_libms_floor_and_round_at_every_size() {
+        // the pixel and the weight as libm's floor and round give them
+        let libm = |a: f32, n: usize| {
+            let x = f64::from(a) * n as f64 - 0.5;
+            let x0 = x.floor();
+            (x0 as i64, (((x - x0) * 256.0).round() / 256.0) as f32)
+        };
+        let mut r = 0x2545_f491u32;
+        let mut next = move || {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r
+        };
+        let mut sizes = vec![1, 2, 3, 5, 7, 16, 37, 255, 256, 257, 1000, 1024, 2048, 4096, 8192, 16384, 65536];
+        sizes.extend((0..40).map(|_| 1 + (next() % 20_000) as usize));
+        for n in sizes {
+            let mut coords = vec![0.0f32, -0.0, 1.0, -1.0, 1e-30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9, -1e9, f32::MAX, f32::MIN];
+            // tiny ones, where the half a pixel before the first centre is rounded off
+            for k in 0..150 {
+                let a = math::powi(2.0f32, -k);
+                coords.extend([a, -a, a.next_up(), -a.next_down(), a * 1.75, -a * 1.75]);
+            }
+            for _ in 0..2000 {
+                // a pixel's centre, then a whole or half step past it, and a hair either side: where the floor and the rounding turn
+                let pixel = f64::from(next() % (3 * n as u32)) - n as f64;
+                let a = ((pixel + 0.5 + f64::from(next() % 513) / 512.0) / n as f64) as f32;
+                coords.extend([a, a.next_up(), a.next_down(), f32::from_bits(next()), (next() as f32 / u32::MAX as f32) * 8.0 - 4.0]);
+            }
+            for a in coords {
+                let ((i, f), (j, g)) = (stepped_axis(a, n), libm(a, n));
+                assert_eq!((i, f.to_bits()), (j, g.to_bits()), "{a:e} of {n}");
+            }
         }
     }
 
