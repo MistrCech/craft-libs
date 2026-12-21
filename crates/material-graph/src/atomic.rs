@@ -869,9 +869,23 @@ pub(crate) fn sample_stepped<P: Pixel>(t: &Image<P>, u: f32, v: f32) -> P {
 /// (measured: instances of a pixel or so, stitches' strips and plastic_grip's dots, came out a half to a third as bright as a
 /// wrapped read gives, mean 51 and 35 off; with the edge fading to black 0.17 and 0.12, 100% within one step).
 pub(crate) fn sample_stepped_bordered(t: &Tex, u: f32, v: f32) -> [f32; 4] {
-    let (w, h) = (t.w as i64, t.h as i64);
-    let at = |i: i64, j: i64| if (0..w).contains(&i) && (0..h).contains(&j) { t.px_at((j * w + i) as usize) } else { [0.0; 4] };
+    sample_stepped_bordered_as(t, u, v, |p| p)
+}
+
+/// [`sample_stepped_bordered`] of what `take` keeps of each pixel, such as one channel of it for a grey read: the same
+/// operations on what it keeps, so the same bits.
+#[inline]
+pub(crate) fn sample_stepped_bordered_as<P: Pixel>(t: &Tex, u: f32, v: f32, take: impl Fn([f32; 4]) -> P) -> P {
     let (i, j, fx, fy) = stepped_weights(t, u, v);
+    // all four pixels inside, as nearly every read is: two runs of two
+    if i >= 0 && j >= 0 && (i as usize) + 1 < t.w && (j as usize) + 1 < t.h {
+        let k = j as usize * t.w + i as usize;
+        if let (Some(&[a, b]), Some(&[c, d])) = (t.px.get(k..k + 2), t.px.get(k + t.w..k + t.w + 2)) {
+            return stepped_lerp(take(a), take(b), take(c), take(d), fx, fy);
+        }
+    }
+    let (w, h) = (t.w as i64, t.h as i64);
+    let at = |i: i64, j: i64| take(if (0..w).contains(&i) && (0..h).contains(&j) { t.px_at((j * w + i) as usize) } else { [0.0; 4] });
     let (i1, j1) = (i.wrapping_add(1), j.wrapping_add(1));
     stepped_lerp(at(i, j), at(i1, j), at(i, j1), at(i1, j1), fx, fy)
 }
@@ -1333,14 +1347,25 @@ mod tests {
     #[test]
     fn stepped_reads_and_doubled_columns_are_what_they_replace() {
         // the bilinear read with libm's floor and round, as it was
-        let old = |t: &Tex, u: f32, v: f32| -> [f32; 4] {
+        // (bordered: transparent black past the edges, every pixel through a check of the image's bounds)
+        let read = |t: &Tex, u: f32, v: f32, bordered: bool| -> [f32; 4] {
             let (x, y) = (f64::from(u) * t.w as f64 - 0.5, f64::from(v) * t.h as f64 - 0.5);
             let (x0, y0) = (x.floor(), y.floor());
             let step = |f: f64| ((f * 256.0).round() / 256.0) as f32;
             let (fx, fy) = (step(x - x0), step(y - y0));
             let (i, j) = (x0 as i64, y0 as i64);
             let (i1, j1) = (i.wrapping_add(1), j.wrapping_add(1));
-            let (a, b, c, d) = (t.at(i, j), t.at(i1, j), t.at(i, j1), t.at(i1, j1));
+            let (w, h) = (t.w as i64, t.h as i64);
+            let at = |i: i64, j: i64| {
+                if !bordered {
+                    t.at(i, j)
+                } else if (0..w).contains(&i) && (0..h).contains(&j) {
+                    t.px_at((j * w + i) as usize)
+                } else {
+                    [0.0; 4]
+                }
+            };
+            let (a, b, c, d) = (at(i, j), at(i1, j), at(i, j1), at(i1, j1));
             std::array::from_fn(|k| {
                 let (top, bottom) = (a[k] + (b[k] - a[k]) * fx, c[k] + (d[k] - c[k]) * fx);
                 top + (bottom - top) * fy
@@ -1361,8 +1386,12 @@ mod tests {
         }
         for (k, u) in coords.iter().enumerate() {
             let v = coords[(k * 7919) % coords.len()];
-            let (a, b) = (sample_stepped(&t, *u, v), old(&t, *u, v));
+            let (a, b) = (sample_stepped(&t, *u, v), read(&t, *u, v, false));
             assert!(a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()), "{u} {v}: {a:?} {b:?}");
+            let (a, b) = (sample_stepped_bordered(&t, *u, v), read(&t, *u, v, true));
+            assert!(a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()), "bordered {u} {v}: {a:?} {b:?}");
+            let grey = sample_stepped_bordered_as(&t, *u, v, |p| p[0]);
+            assert_eq!(grey.to_bits(), b[0].to_bits(), "bordered grey {u} {v}: {grey} {b:?}");
         }
         // doubling across without a transpose there and back, both ways at the edge
         for wrap in [false, true] {
