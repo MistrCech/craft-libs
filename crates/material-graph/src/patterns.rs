@@ -1034,6 +1034,9 @@ const CAPSULE_RADIUS: f32 = 0.223_606_8; // 1 / sqrt(20)
 const CAPSULE_REACH: f32 = 0.7698;
 /// The gaussian (pattern 4): `exp(-11.1 r^2) - exp(-11.1)` inside the disc (not `2^(-16 r^2)`).
 const GAUSSIAN_FALLOFF: f32 = 11.1;
+/// `math::exp(-GAUSSIAN_FALLOFF)`, which the gaussian is lowered by to reach 0 at the rim: worked out once, not at each
+/// pixel (a test checks the bits).
+const GAUSSIAN_RIM: f32 = f32::from_bits(0x377d_8ae9);
 /// Waves (pattern 9): `(1 - r^2) cos^2((1.5 + 6 v) pi x)`.
 const WAVES_BASE: f32 = 1.5;
 const WAVES_PER_VARIATION: f32 = 6.0;
@@ -1061,7 +1064,7 @@ pub(crate) fn shape(kind: i32, x: f32, y: f32, variation: f32) -> Option<f32> {
         2 => paraboloid,
         3 => bell,
         // reaches 0 at the rim; measured on a 16-bit node at two sizes to within the export's rounding, at every radius
-        4 => (math::exp(-GAUSSIAN_FALLOFF * r2) - math::exp(-GAUSSIAN_FALLOFF)).max(0.0) * inside,
+        4 => (math::exp(-GAUSSIAN_FALLOFF * r2) - GAUSSIAN_RIM).max(0.0) * inside,
         5 => math::powi((1.0 - r).max(0.0), 4),
         6 => 1.0 - x.abs().max(y.abs()),
         7 => {
@@ -1331,6 +1334,12 @@ mod tests {
         assert!((at(0.5) - (math::exp(-11.1f32 * 0.25) - math::exp(-11.1f32))).abs() < 1e-6);
         assert!(at(1.0).abs() < 1e-6, "reaches 0 at the rim");
         assert_eq!(shape(4, 0.8, 0.8, 0.0), Some(0.0), "outside the disc");
+    }
+
+    #[test]
+    fn the_gaussians_rim_is_the_exp_it_stands_for() {
+        let rim = math::exp(-super::GAUSSIAN_FALLOFF);
+        assert_eq!(super::GAUSSIAN_RIM.to_bits(), rim.to_bits(), "{:#x}", rim.to_bits());
     }
 
     #[test]
