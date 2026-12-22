@@ -190,6 +190,13 @@ pub fn floor64(x: f64) -> f64 {
     }
 }
 
+/// `f64::trunc` without a libm call (see [`floor64`]), the same for every input (a zero result may lose its sign, which
+/// the callers' comparisons don't see): below 2^62 in size by conversion, anything else through `trunc` itself.
+#[inline(always)]
+pub fn trunc64(x: f64) -> f64 {
+    if x.abs() < 4.611_686_018_427_388e18 { x as i64 as f64 } else { x.trunc() }
+}
+
 pub fn lum(p: [f32; 4]) -> f32 {
     0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
 }
@@ -493,6 +500,79 @@ mod fast_path_tests {
     fn floor64_is_floor_bit_for_bit() {
         for x in edges() {
             assert_eq!(floor64(x).to_bits(), x.floor().to_bits(), "{x:e}");
+        }
+    }
+
+    #[test]
+    fn trunc64_is_trunc() {
+        let p52 = 4_503_599_627_370_496.0f64;
+        let mut cases = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.499_999_999_999_999_94,
+            -0.499_999_999_999_999_94,
+            0.3,
+            -0.3,
+            p52 - 0.5,
+            -(p52 - 0.5),
+            p52,
+            -p52,
+            p52 + 1.0,
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e300,
+            -1e300,
+            4.611_686_018_427_388e18,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+        ];
+        for k in 0..2000 {
+            let h = k as f64 * 0.5;
+            cases.extend([h, -h, h + f64::EPSILON * h, h - f64::EPSILON * h, f64::from_bits(h.to_bits() + 1)]);
+        }
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let check = |x: f64| {
+            let (a, b) = (trunc64(x), x.trunc());
+            assert!(a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0) || (a.is_nan() && b.is_nan()), "trunc {x:e}");
+        };
+        cases.into_iter().for_each(check);
+        for i in 0..10_000_000u64 {
+            let r = next();
+            let x = match i % 4 {
+                // any bit pattern: every magnitude, NaNs and infinities among them
+                0 => f64::from_bits(r),
+                // within the 16-bit range, in halves and around them
+                1 => ((r >> 11) as f64 / (1u64 << 53) as f64) * 131_072.0 - 65_536.0,
+                // halves of whole numbers up to 2^53, and one step either side
+                2 => {
+                    let h = ((r >> 11) % (1u64 << 53)) as f64 * 0.5;
+                    let h = if r & 1 == 0 { h } else { -h };
+                    match (r >> 1) % 3 {
+                        0 => h,
+                        1 => f64::from_bits(h.to_bits().wrapping_add(1)),
+                        _ => f64::from_bits(h.to_bits().wrapping_sub(1)),
+                    }
+                }
+                _ => ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * crate::math::powi(10f64, (r % 40) as i32 - 20),
+            };
+            check(x);
         }
     }
 

@@ -1345,7 +1345,7 @@ pub(crate) fn compiled_box_axis<P: Pixel>(t: &Image<P>, r: f32, wrap: bool, form
     let w = t.w;
     let hold = move |v: f64| -> f64 {
         if format == COMPILED_16_BIT {
-            v.floor() + if v.fract() >= 0.5 { 1.0 } else { 0.0 }
+            crate::tex::floor64(v) + if v - crate::tex::trunc64(v) >= 0.5 { 1.0 } else { 0.0 }
         } else {
             f64::from(crate::ops::compiled_8bit((v / STEPS_16) as f32)) * STEPS_16
         }
@@ -1374,8 +1374,10 @@ pub(crate) fn compiled_box_axis<P: Pixel>(t: &Image<P>, r: f32, wrap: bool, form
                     levels.push(next);
                 }
                 let base = levels.first().map_or(&[][..], Vec::as_slice);
-                let at = |x: i64| get(base, x.rem_euclid((w as i64).max(1)) as usize);
-                let read = |near: i64, end: i64| ((1.0 - far) * at(near) + far * at(end) + 0.5).floor();
+                // (a row of a power of two pixels, which the guard above makes sure of: the wrap is a mask, also of a negative x)
+                let mask = w as i64 - 1;
+                let at = |x: i64| get(base, (x & mask) as usize);
+                let read = |near: i64, end: i64| crate::tex::floor64((1.0 - far) * at(near) + far * at(end) + 0.5);
                 for (x, d) in dst.iter_mut().enumerate() {
                     let x = x as i64;
                     let sum = if n == 3 {
@@ -1394,7 +1396,9 @@ pub(crate) fn compiled_box_axis<P: Pixel>(t: &Image<P>, r: f32, wrap: bool, form
                     let mean = sum / (2.0 * r);
                     // to 16 bits here, in double precision: single precision moves values across the rounding
                     let held = if format == COMPILED_16_BIT {
-                        ((STEPS_16 * (mean / STEPS_16 * FINE_16 as f64).floor() + FINE_16_TIE_DOWN as f64) / FINE_16 as f64).floor()
+                        crate::tex::floor64(
+                            (STEPS_16 * crate::tex::floor64(mean / STEPS_16 * FINE_16 as f64) + FINE_16_TIE_DOWN as f64) / FINE_16 as f64,
+                        )
                     } else {
                         mean
                     };
@@ -1415,7 +1419,9 @@ fn pyramid_sum(levels: &[Vec<f64>], s: i64, e: i64, l: usize, top: usize) -> f64
     }
     let weight = (1u64 << l) as f64;
     let level = levels.get(l).map_or(&[][..], Vec::as_slice);
-    let at = |i: i64| get(level, i.rem_euclid((level.len() as i64).max(1)) as usize);
+    // (the levels' lengths are powers of two: the wrap is a mask, else the remainder)
+    let len = level.len() as i64;
+    let at = |i: i64| get(level, if len > 0 && len & (len - 1) == 0 { i & (len - 1) } else { i.rem_euclid(len.max(1)) } as usize);
     if n == 1 {
         return weight * at(s);
     }
