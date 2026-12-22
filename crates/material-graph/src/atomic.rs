@@ -515,6 +515,36 @@ pub(crate) fn dir_warp<P: Pixel, M: crate::tex::Texels>(n: &Node, t: &Image<P>, 
     })
 }
 
+/// [`dir_warp`] of the values of a grey image whose alpha is one value everywhere: as in [`grad_warp_grey`], a bilinear
+/// read of one value at a finite position gives that value, so its alpha stays its own. Held in `steps` where every
+/// value is one ([`crate::tex::grey_from_rows_at`], an alpha of 1 only); `None` when a position isn't finite.
+pub(crate) fn dir_warp_grey<M: crate::tex::Texels>(
+    n: &Node,
+    t: &crate::tex::Grey,
+    map: &M,
+    steps: Option<&crate::tex::Steps>,
+) -> Option<crate::tex::GreyOut> {
+    let crate::accelerator::DirectionalWarpParams { intensity, offset, direction: [cs, sn], aspect: [ax, ay], tile: [tx, ty] } =
+        directional_warp_params(n);
+    let odd = std::sync::atomic::AtomicBool::new(false);
+    let out = crate::tex::grey_from_rows_at(
+        t.w,
+        t.h,
+        |_, v, us, row| {
+            for (o, &u) in row.iter_mut().zip(us) {
+                let d = intensity * (crate::tex::lum(map.sample(u, v).rgba()) - offset);
+                let (x, y) = (u + d * cs * ax, v + d * sn * ay);
+                if !(x.is_finite() && y.is_finite()) {
+                    odd.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                *o = sample_edge_stepped(t, x, y, tx, ty);
+            }
+        },
+        steps,
+    );
+    (!odd.into_inner()).then_some(out)
+}
+
 /// A `grad_warp` node: image `t` of pixels `P` moved along the slopes of the luminance of `map`, to `size`.
 pub(crate) fn grad_warp<P: Pixel, M: crate::tex::Texels>(n: &Node, t: &Image<P>, map: &M, size: [usize; 2]) -> Image<P> {
     grad_warp_along(n, t, &grad_warp_slopes(n, map, size))
@@ -3234,6 +3264,54 @@ mod line_blur_rows_tests {
             let t: Image<f32> = image(w, h, &mut rng, false);
             let n = node(&[("intensity", intensity), ("tile_x", tile), ("tile_y", tile), ("ofmt", format)]);
             assert!(check(&n, &t, 1.0) && check(&n, &t, 0.0), "{w}x{h} {intensity} {format}");
+        }
+    }
+
+    /// Where [`dir_warp_grey`] moves the values alone, the node on (value, alpha) pairs keeps the alpha, the same 1 or +0
+    /// everywhere, and draws those values in the first channel: maps and images with odd values, intensities and offsets
+    /// to far past the image and not finite, tiled or not.
+    #[test]
+    fn dir_warps_keep_a_constant_alpha() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let intensities = [0.0f32, 0.3, 4.0, 40.0, 1e30, f32::NAN, f32::INFINITY, -7.0];
+        // moved alone, and not (a position not finite)
+        let mut ways = [0usize; 2];
+        for round in 0..800 {
+            let (w, h) = (1 + rng.below(40) as usize, 1 + rng.below(33) as usize);
+            let intensity = if round % 2 == 0 { intensities[round / 2 % intensities.len()] } else { rng.unit() * 30.0 - 5.0 };
+            let nums = [
+                ("intensity", intensity),
+                ("angle", rng.unit()),
+                ("map_offset", rng.unit() - 0.5),
+                ("aspect_x", 0.25 + rng.unit() * 2.0),
+                ("aspect_y", 0.25 + rng.unit() * 2.0),
+                ("tile_x", rng.below(2) as f32),
+                ("tile_y", rng.below(2) as f32),
+            ];
+            let n = Node { kind: "dir_warp".into(), nums: nums.iter().map(|&(k, v)| (k.to_string(), v)).collect(), ..Default::default() };
+            let t: Image<f32> = image(w, h, &mut rng, round % 3 == 0);
+            let m: Image<f32> = image(1 + rng.below(40) as usize, 1 + rng.below(33) as usize, &mut rng, round % 5 == 0);
+            let map = crate::tex::GreyIn::F(&m, 1.0);
+            let a = if rng.below(2) == 0 { 1.0 } else { 0.0 };
+            let pairs = dir_warp(&n, &Image { w, h, px: t.px.iter().map(|&v| [v, a]).collect() }, &map);
+            match dir_warp_grey(&n, &t, &map, None) {
+                Some(crate::tex::GreyOut::F(v, _)) => {
+                    assert!(pairs.px.iter().all(|p| p[1].to_bits() == a.to_bits()), "alpha {a} {w}x{h} {nums:?}");
+                    let first = Image { w, h, px: pairs.px.iter().map(|p| p[0]).collect() };
+                    assert_eq!(bits(&v), bits(&first), "{w}x{h} {nums:?}");
+                    ways[0] += 1;
+                }
+                Some(crate::tex::GreyOut::Q(_)) => panic!("held in steps it wasn't given"),
+                None => ways[1] += 1,
+            }
+        }
+        assert!(ways[0] > 400 && ways[1] > 50, "{ways:?}");
+        // a position not finite along one axis only (its aspect not finite) is one too
+        for (ax, ay) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::INFINITY, 0.5), (0.5, f32::INFINITY)] {
+            let nums = [("intensity", 2.0f32), ("angle", 0.1), ("aspect_x", ax), ("aspect_y", ay)];
+            let n = Node { kind: "dir_warp".into(), nums: nums.iter().map(|&(k, v)| (k.to_string(), v)).collect(), ..Default::default() };
+            let (t, m): (Image<f32>, Image<f32>) = (image(16, 8, &mut rng, false), image(16, 8, &mut rng, false));
+            assert!(dir_warp_grey(&n, &t, &crate::tex::GreyIn::F(&m, 1.0), None).is_none(), "{ax} {ay}");
         }
     }
 

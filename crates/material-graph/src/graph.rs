@@ -5137,6 +5137,27 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
                         None => {}
                     }
                 }
+                // a dir_warp likewise, its result of its input's size
+                if slopes.is_none() && grey_values_alone(t) {
+                    use crate::tex::Texels;
+                    let a = t.alpha();
+                    let steps = steps.filter(|_| a.to_bits() == 1.0f32.to_bits() && !rolls(n) && (t.width(), t.height()) == (s, hs));
+                    let values = t.floats();
+                    let out = match (map, map.grey_in()) {
+                        (_, Some(m)) => crate::atomic::dir_warp_grey(n, &values, &m, steps),
+                        (Val::Rgba(m), None) => crate::atomic::dir_warp_grey(n, &values, m.as_ref(), steps),
+                        _ => None,
+                    };
+                    #[cfg(test)]
+                    if out.is_some() {
+                        grey_tests::VALUES_ONLY.with(|n| n.set(n.get() + 1));
+                    }
+                    match out {
+                        Some(crate::tex::GreyOut::Q(q)) => return Ok(Some(Computed::Stepped(q))),
+                        Some(crate::tex::GreyOut::F(out, _)) => return Ok(Some(Computed::Grey(after_compute(out, n, s, hs), a))),
+                        None => {}
+                    }
+                }
                 let t = pairs(t);
                 let out = if let Some(slopes) = &slopes {
                     crate::atomic::grad_warp_along(n, &t, slopes)
@@ -5241,11 +5262,17 @@ fn pairs(g: crate::tex::GreyIn) -> crate::tex::Image<[f32; 2]> {
     crate::tex::Image { w: g.width(), h: g.height(), px }
 }
 
-/// Whether a blur of grey image `t` may draw its values alone: its alpha is 1 or +0, and [`after_compute`] neither
-/// resamples nor moves the result. (An empty result from pairs is opaque, whatever the alpha.)
+/// Whether a node may draw the values alone of grey image `t` where that is what it draws on (value, alpha) pairs: its
+/// alpha is 1 or +0, and it isn't empty (an empty image's result from pairs is opaque, whatever the alpha).
+fn grey_values_alone(t: crate::tex::GreyIn) -> bool {
+    !t.is_empty() && crate::tex::grey_alpha_ok(t.alpha())
+}
+
+/// Whether a blur of grey image `t` may draw its values alone: [`grey_values_alone`], and [`after_compute`] neither
+/// resamples nor moves the result.
 fn blurs_values_alone(n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> bool {
     use crate::tex::Texels;
-    !t.is_empty() && (t.width(), t.height()) == (s, hs) && !rolls(n) && crate::tex::grey_alpha_ok(t.alpha())
+    (t.width(), t.height()) == (s, hs) && !rolls(n) && grey_values_alone(t)
 }
 
 /// A `line_blur` node on the values alone of grey image `t`, where that is what it draws on (value, alpha) pairs: the
@@ -6000,7 +6027,7 @@ mod grey_tests {
         pub(super) static GREY_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// grey warps that read as a plan says
         pub(super) static PLANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// grey blurs computed on their values alone
+        /// grey blurs and directional warps computed on their values alone
         pub(super) static VALUES_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -6227,6 +6254,45 @@ mod grey_tests {
         for set in ["intensity=3 tile_x=0.5", "intensity=3 tile_y=1.25"] {
             assert_eq!(values_only(set), 0, "{set}");
         }
+    }
+
+    #[test]
+    fn grey_dir_warps_run_on_the_values() {
+        let values_only = |body: &str| {
+            VALUES_ONLY.with(|c| c.set(0));
+            for compiled in [false, true] {
+                same(body, 32, compiled);
+            }
+            VALUES_ONLY.with(std::cell::Cell::get)
+        };
+        for set in [
+            "intensity=4 angle=0.3",
+            "intensity=9 tile_x=0 map_offset=0.2 ofmt=6",
+            "intensity=0.7 angle=0.6 tile_y=0 aspect_y=3 ofmt=5",
+            "intensity=40 angle=0.1 ofmt=7",
+            "intensity=3 osize_rel=-1 ofmt=6",
+            "intensity=3 tile_x=1.5 ofmt=6",
+        ] {
+            for map in ["@1", "@4", "@5", "@8"] {
+                assert!(values_only(&format!("node 10 dir_warp in=@2 map={map} {set}\noutput out 10\n")) > 0, "{set} {map}");
+            }
+            // along a map in RGBA
+            let rgba = format!("node 9 color r=0.2 g=0.5 b=0.9\nnode 10 dir_warp in=@2 map=@9 {set}\noutput out 10\n");
+            assert!(values_only(&rgba) > 0, "{set} rgba map");
+        }
+        // positions that aren't finite go by pairs
+        for set in ["intensity=nan", "intensity=inf angle=0.2"] {
+            assert_eq!(values_only(&format!("node 10 dir_warp in=@2 map=@1 {set}\noutput out 10\n")), 0, "{set}");
+        }
+    }
+
+    /// An empty grey image goes by pairs, and one whose alpha isn't 1 or +0.
+    #[test]
+    fn values_alone_of_a_grey_image_of_alpha_1_or_0() {
+        let (empty, one) = (Grey { w: 0, h: 0, px: vec![] }, Grey { w: 1, h: 1, px: vec![0.5] });
+        assert!(!grey_values_alone(crate::tex::GreyIn::F(&empty, 1.0)));
+        assert!(grey_values_alone(crate::tex::GreyIn::F(&one, 1.0)) && grey_values_alone(crate::tex::GreyIn::F(&one, 0.0)));
+        assert!(!grey_values_alone(crate::tex::GreyIn::F(&one, 0.5)) && !grey_values_alone(crate::tex::GreyIn::F(&one, -0.0)));
     }
 
     /// An empty grey image goes by pairs: their empty result is opaque, whatever the alpha.
