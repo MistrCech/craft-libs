@@ -1656,69 +1656,124 @@ fn line_blur_sheared<P: Pixel>(t: &Image<P>, slope: f32, r: f32, tx: bool, ty: b
             inside.then_some((hi, lo))
         })
         .flatten();
-    // the sheared image, averaged along its rows; columns `0..w` of it are kept
-    let blurred: Vec<Vec<P>> = crate::tex::par_map(rows, |ry| {
-        let y = ry as i64 - extra;
-        // the running sums of the row, `ch` channels to a position
-        let mut cum = vec![0.0f64; (span + 1) * ch];
-        for (k, &(cx, s, exact)) in columns.iter().enumerate() {
-            let (i, f) = match exact {
-                Some((i, f)) => (y + i, f),
-                None => shear_lerp(y as f64 + s),
+    // the sheared image, averaged along its rows; columns `0..w` of it are kept, a row after another
+    let wu = t.w.max(1);
+    let mut blurred = vec![P::NONE; rows * t.w];
+    let cancel = &crate::context::current_cancel();
+    // runs of whole groups of rows (at most 4096 rows), so a cancelled evaluation stops soon
+    let run_rows = rows.div_ceil((crate::par::helpers() + 1) * 4).clamp(1, 4096).next_multiple_of(SHEAR_LANES);
+    crate::par::for_each_run_mut(&mut blurred, run_rows * wu, |first, run| {
+        if crate::context::is_set(cancel) {
+            return;
+        }
+        // the running sums of a group of rows, `ch` channels to a position of each row (position 0 stays 0)
+        let mut cum = vec![0.0f64; (span + 1) * SHEAR_LANES * ch];
+        for (g, group) in run.chunks_mut(SHEAR_LANES * wu).enumerate() {
+            let first_row = first / wu + g * SHEAR_LANES;
+            let lanes = group.len() / wu;
+            // a column after another for every row of the group: they read neighbouring rows of the image
+            let block = SHEAR_LANES * ch;
+            let mut rest = cum.as_mut_slice();
+            for &(cx, s, exact) in &columns {
+                let Some((prev, tail)) = std::mem::take(&mut rest).split_at_mut_checked(block) else { break };
+                let Some(next) = tail.get_mut(..block) else { break };
+                let y0 = first_row as i64 - extra;
+                // this column's pixel in each row of the group
+                let mut ps = [P::NONE; SHEAR_LANES];
+                match exact {
+                    Some((i, f)) => {
+                        // one weight for every row: row `l` reads rows `y0 + i + l` and the one below it, and the one below
+                        // is the next row's first
+                        let mut vals = [P::NONE; SHEAR_LANES + 1];
+                        for (l, v) in vals.iter_mut().enumerate().take(lanes + 1) {
+                            *v = t.px_at((row(y0 + i + l as i64) * w + cx) as usize);
+                        }
+                        for (p, ab) in ps.iter_mut().zip(vals.windows(2)) {
+                            if let [a, b] = ab {
+                                *p = lerp_rows(*a, *b, f);
+                            }
+                        }
+                    }
+                    None => {
+                        for (lane, p) in ps.iter_mut().enumerate().take(lanes) {
+                            let (i, f) = shear_lerp((y0 + lane as i64) as f64 + s);
+                            *p = lerp_rows(t.px_at((row(i) * w + cx) as usize), t.px_at((row(i + 1) * w + cx) as usize), f);
+                        }
+                    }
+                }
+                // the sums of the columns so far and the pixel of each row added, in the column's order
+                for ((before, after), p) in prev.chunks_exact(ch).zip(next.chunks_exact_mut(ch)).zip(&ps) {
+                    for (c, (b, n)) in before.iter().zip(after.iter_mut()).enumerate() {
+                        *n = *b + f64::from(p.ch(c));
+                    }
+                }
+                rest = tail;
+            }
+            // where a position falls in the row, a stepped function: the step and how far into it
+            let step = |x: f64| {
+                let x = x.clamp(0.0, span as f64);
+                let i = (x.floor() as usize).min(span.saturating_sub(1));
+                (i, x - i as f64)
             };
-            let p = lerp_rows(t.px_at((row(i) * w + cx) as usize), t.px_at((row(i + 1) * w + cx) as usize), f);
-            for c in 0..ch {
-                let before = get(&cum, k * ch + c);
-                if let Some(next) = cum.get_mut((k + 1) * ch + c) {
-                    *next = before + f64::from(p.ch(c));
+            // the integral of a row up to that position
+            let integral = |(i, f): (usize, f64), lane: usize, c: usize| {
+                let (a, b) = (get(&cum, (i * SHEAR_LANES + lane) * ch + c), get(&cum, ((i + 1) * SHEAR_LANES + lane) * ch + c));
+                a + (b - a) * f
+            };
+            for x in 0..t.w {
+                // the ends of every box, each its column plus the same offset: the same for every row
+                let (hi, lo) = match &ends {
+                    Some(((oh, fh), (ol, fl))) => (((x as i64 + oh) as usize, *fh), ((x as i64 + ol) as usize, *fl)),
+                    None => {
+                        let centre = (x as i64 + pad) as f64 + 0.5;
+                        (step(centre + r64), step(centre - r64))
+                    }
+                };
+                for lane in 0..lanes {
+                    let v = P::from_ch(|c| ((integral(hi, lane, c) - integral(lo, lane, c)) / (2.0 * r64)) as f32);
+                    if let Some(d) = group.get_mut(lane * wu + x) {
+                        *d = v;
+                    }
                 }
             }
-        }
-        // where a position falls in the row, a stepped function: the step and how far into it
-        let step = |x: f64| {
-            let x = x.clamp(0.0, span as f64);
-            let i = (x.floor() as usize).min(span.saturating_sub(1));
-            (i, x - i as f64)
-        };
-        // the integral of the row up to that position
-        let integral = |(i, f): (usize, f64), c: usize| {
-            let (a, b) = (get(&cum, i * ch + c), get(&cum, (i + 1) * ch + c));
-            a + (b - a) * f
-        };
-        let box_at = |hi: (usize, f64), lo: (usize, f64)| P::from_ch(|c| ((integral(hi, c) - integral(lo, c)) / (2.0 * r64)) as f32);
-        match &ends {
-            // the ends of every box, each its column plus the same offset
-            Some(((oh, fh), (ol, fl))) => (0..t.w as i64).map(|x| box_at(((x + oh) as usize, *fh), ((x + ol) as usize, *fl))).collect(),
-            None => (0..t.w)
-                .map(|x| {
-                    let centre = (x as i64 + pad) as f64 + 0.5;
-                    box_at(step(centre + r64), step(centre - r64))
-                })
-                .collect(),
         }
     });
     let mut out = t.clone();
     // each column's row offset and weight back, where exact (as above)
     let back: Vec<(f64, ExactStep)> = (0..w).map(|x| (shift(x), sums_exactly(shift(x)).then(|| shear_lerp(-shift(x))))).collect();
     crate::tex::par_rows(&mut out.px, t.w, |start, chunk| {
-        // the runs start on a row
-        for (j, line) in chunk.chunks_mut(t.w.max(1)).enumerate() {
-            let y = (start / t.w.max(1) + j) as i64;
-            for ((x, d), &(s, exact)) in line.iter_mut().enumerate().zip(&back) {
-                let (j, f) = match exact {
-                    Some((j, f)) => (y + j, f),
-                    None => shear_lerp(y as f64 - s),
-                };
-                let at = |q: i64| {
-                    if ty { (if (0..h).contains(&q) { q } else { q.rem_euclid(h) }) as usize } else { (q + extra).clamp(0, rows as i64 - 1) as usize }
-                };
-                let read = |row: usize| blurred.get(row).and_then(|r| r.get(x).copied()).unwrap_or(P::NONE);
-                *d = lerp_rows(read(at(j)), read(at(j + 1)), f);
+        // the runs start on a row; a band of columns at a time, so that the diagonal each reads from stays in cache
+        for x0 in (0..t.w).step_by(SHEAR_BAND) {
+            let x1 = (x0 + SHEAR_BAND).min(t.w);
+            let Some(band) = back.get(x0..x1) else { continue };
+            for (j, line) in chunk.chunks_mut(wu).enumerate() {
+                let y = (start / wu + j) as i64;
+                let Some(seg) = line.get_mut(x0..x1) else { continue };
+                for (i, (d, &(s, exact))) in seg.iter_mut().zip(band).enumerate() {
+                    let x = x0 + i;
+                    let (j, f) = match exact {
+                        Some((j, f)) => (y + j, f),
+                        None => shear_lerp(y as f64 - s),
+                    };
+                    let at = |q: i64| {
+                        if ty {
+                            (if (0..h).contains(&q) { q } else { q.rem_euclid(h) }) as usize
+                        } else {
+                            (q + extra).clamp(0, rows as i64 - 1) as usize
+                        }
+                    };
+                    let read = |row: usize| blurred.get(row * t.w + x).copied().unwrap_or(P::NONE);
+                    *d = lerp_rows(read(at(j)), read(at(j + 1)), f);
+                }
             }
         }
     });
     Some(out)
 }
+
+/// Rows of the sheared image summed together, a column at a time, and columns of the image drawn together on the way back.
+const SHEAR_LANES: usize = 8;
+const SHEAR_BAND: usize = 16;
 
 /// The row offset and weight a shift reads at, where it sums exactly with every row (see [`sums_exactly`]).
 type ExactStep = Option<(i64, f32)>;
