@@ -5091,7 +5091,14 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
         },
         // the kinds whose alpha is worked out with the value: on (value, alpha) pairs, grey again when the alpha is one
         // of 1 or +0
-        "box_blur" if all_grey => grey("in").map(|t| from_pairs(after_compute(crate::atomic::box_blur(n, &pairs(t)), n, s, hs))),
+        "box_blur" if all_grey => grey("in").map(|t| match box_blur_grey(n, t, s, hs) {
+            Some(values) => {
+                #[cfg(test)]
+                grey_tests::VALUES_ONLY.with(|n| n.set(n.get() + 1));
+                Computed::Grey(values, t.alpha())
+            }
+            None => from_pairs(after_compute(crate::atomic::box_blur(n, &pairs(t)), n, s, hs)),
+        }),
         "line_blur" if all_grey => match grey("in") {
             Some(t) => Some(match line_blur_grey(id, n, t, s, hs) {
                 Some(values) => {
@@ -5234,13 +5241,23 @@ fn pairs(g: crate::tex::GreyIn) -> crate::tex::Image<[f32; 2]> {
     crate::tex::Image { w: g.width(), h: g.height(), px }
 }
 
-/// A `line_blur` node on the values alone of grey image `t`, where that is what it draws on (value, alpha) pairs: the
-/// blur keeps the alpha as it is ([`crate::atomic::line_blur_values`]), and [`after_compute`] neither resamples nor
-/// moves the result. (An empty result from pairs is opaque, whatever the alpha.)
-fn line_blur_grey(id: u32, n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> Option<Result<Grey, Error>> {
+/// Whether a blur of grey image `t` may draw its values alone: its alpha is 1 or +0, and [`after_compute`] neither
+/// resamples nor moves the result. (An empty result from pairs is opaque, whatever the alpha.)
+fn blurs_values_alone(n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> bool {
     use crate::tex::Texels;
-    let as_computed = !t.is_empty() && (t.width(), t.height()) == (s, hs) && !rolls(n);
-    (as_computed && crate::tex::grey_alpha_ok(t.alpha())).then(|| crate::atomic::line_blur_values(id, n, &t.floats(), t.alpha())).flatten()
+    !t.is_empty() && (t.width(), t.height()) == (s, hs) && !rolls(n) && crate::tex::grey_alpha_ok(t.alpha())
+}
+
+/// A `line_blur` node on the values alone of grey image `t`, where that is what it draws on (value, alpha) pairs: the
+/// blur keeps the alpha as it is ([`crate::atomic::line_blur_values`]), and [`blurs_values_alone`].
+fn line_blur_grey(id: u32, n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> Option<Result<Grey, Error>> {
+    blurs_values_alone(n, t, s, hs).then(|| crate::atomic::line_blur_values(id, n, &t.floats(), t.alpha())).flatten()
+}
+
+/// A `box_blur` node on the values alone of grey image `t`, where that is what it draws on (value, alpha) pairs: the
+/// blur keeps the alpha as it is ([`crate::atomic::box_blur_values`]), and [`blurs_values_alone`].
+fn box_blur_grey(n: &Node, t: crate::tex::GreyIn, s: usize, hs: usize) -> Option<Grey> {
+    blurs_values_alone(n, t, s, hs).then(|| crate::atomic::box_blur_values(n, &t.floats(), t.alpha())).flatten()
 }
 
 /// (value, alpha) pairs as a result: grey when the alpha is the same 1 or +0 everywhere, else RGBA.
@@ -5983,7 +6000,7 @@ mod grey_tests {
         pub(super) static GREY_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// grey warps that read as a plan says
         pub(super) static PLANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// grey line blurs computed on their values alone
+        /// grey blurs computed on their values alone
         pub(super) static VALUES_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -6184,6 +6201,30 @@ mod grey_tests {
             assert!(values_only(set) > 0, "{set}");
         }
         for set in ["intensity=3 angle=0.1 tile_x=0.5", "intensity=3 angle=0.1 tile_y=1.25", "intensity=3 angle=0 tile_x=0.5"] {
+            assert_eq!(values_only(set), 0, "{set}");
+        }
+    }
+
+    #[test]
+    fn grey_box_blurs_run_on_the_values() {
+        let values_only = |set: &str| {
+            VALUES_ONLY.with(|c| c.set(0));
+            for compiled in [false, true] {
+                same(&format!("node 10 box_blur in=@2 {set}\noutput out 10\n"), 32, compiled);
+            }
+            VALUES_ONLY.with(std::cell::Cell::get)
+        };
+        for set in [
+            "intensity=0.4",
+            "intensity=6 tile_x=0",
+            "intensity=12 ofmt=6",
+            "intensity=3 ofmt=5 tile_y=0",
+            "intensity=9 ofmt=7 aspect_x=0.3",
+            "intensity=2 osize_rel=-1",
+        ] {
+            assert!(values_only(set) > 0, "{set}");
+        }
+        for set in ["intensity=3 tile_x=0.5", "intensity=3 tile_y=1.25"] {
             assert_eq!(values_only(set), 0, "{set}");
         }
     }

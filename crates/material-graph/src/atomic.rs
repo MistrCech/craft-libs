@@ -359,20 +359,63 @@ pub(crate) fn resident_filter<'a>(
     Some(ResidentFilter { source, size, tile, div, operation })
 }
 
+/// What a `box_blur` node reads, for an image of `w` x `h` pixels: its radius along each axis in pixels, its tiling and format.
+struct BoxBlurSettings {
+    radius: [f32; 2],
+    tile: [bool; 2],
+    format: u32,
+}
+
+fn box_blur_settings(n: &Node, w: usize, h: usize) -> BoxBlurSettings {
+    let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
+    let i = f("intensity", BLUR_DEFAULT_INTENSITY);
+    BoxBlurSettings {
+        radius: [i * f("aspect_x", 1.0) * w as f32 / INTENSITY_SPAN, i * f("aspect_y", 1.0) * h as f32 / INTENSITY_SPAN],
+        tile: [f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5],
+        format: f("ofmt", 0.0).round() as u32,
+    }
+}
+
+/// Whether a box blur in `format` holds its pass across in that format ([`held_blur`]).
+fn holds_the_pass(format: u32) -> bool {
+    matches!(format, COMPILED_8_BIT | COMPILED_16_BIT | COMPILED_HALF)
+}
+
 /// A `box_blur` node on an image of pixels `P`.
 pub(crate) fn box_blur<P: Pixel>(n: &Node, t: &Image<P>) -> Image<P> {
-    let f = |k: &str, d: f32| n.nums.get(k).copied().unwrap_or(d);
-    let (i, tx, ty) = (f("intensity", BLUR_DEFAULT_INTENSITY), f("tile_x", 1.0) > 0.5, f("tile_y", 1.0) > 0.5);
-    let (ax, ay) = (f("aspect_x", 1.0), f("aspect_y", 1.0));
-    let (rx, ry) = (i * ax * t.w as f32 / INTENSITY_SPAN, i * ay * t.h as f32 / INTENSITY_SPAN);
-    let ofmt = f("ofmt", 0.0).round() as u32;
-    if matches!(ofmt, COMPILED_8_BIT | COMPILED_16_BIT | COMPILED_HALF) {
+    box_blur_by(&box_blur_settings(n, t.w, t.h), t)
+}
+
+fn box_blur_by<P: Pixel>(s: &BoxBlurSettings, t: &Image<P>) -> Image<P> {
+    let BoxBlurSettings { radius: [rx, ry], tile: [tx, ty], format } = *s;
+    if holds_the_pass(format) {
         // a node holding 8 bits runs across first and holds the pass in 8 bits too (measured on synthetic graphs at radius 0.9 to 2.4:
         // 99 to 100% of pixels exact, where one rounding at the end gets 86 to 92%)
-        held_blur(t, rx, ry, tx, ty, ofmt)
+        held_blur(t, rx, ry, tx, ty, format)
     } else {
         box_axis(&box_columns(t, ry, ty), rx, tx)
     }
+}
+
+/// A `box_blur` node on the values alone of a grey image whose alpha is `alpha` everywhere, 1 or +0: what [`box_blur`]
+/// draws in the first channel of (value, alpha) pairs, each channel blurred apart from the other, and that alpha in the
+/// second. `None` where the blur changes the alpha (`box_blurs_keep_a_constant_alpha`).
+///
+/// The box blurs each column apart and then each row (in the formats that hold the pass, each row and then each column),
+/// so a constant alpha comes out everywhere as it does on one column and one row of it: those are blurred and looked at.
+pub(crate) fn box_blur_values(n: &Node, t: &Image<f32>, alpha: f32) -> Option<Image<f32>> {
+    let s = box_blur_settings(n, t.w, t.h);
+    let BoxBlurSettings { radius: [rx, ry], tile: [tx, ty], format } = s;
+    let line = |len: usize| Image { w: len, h: 1, px: vec![alpha; len] };
+    let kept = |l: &Image<f32>| l.px.iter().all(|a| a.to_bits() == alpha.to_bits());
+    let keeps = if holds_the_pass(format) {
+        let mut across = compiled_box_axis(&line(t.w), rx, tx, format);
+        crate::ops::apply_format(&mut across, format);
+        kept(&across) && kept(&compiled_box_axis(&line(t.h), ry, ty, format))
+    } else {
+        kept(&box_axis(&line(t.h), ry, ty)) && kept(&box_axis(&line(t.w), rx, tx))
+    };
+    keeps.then(|| box_blur_by(&s, t))
 }
 
 /// What a `line_blur` node reads: its intensity, aspect, angle (with its sine and cosine), tiling and format.
@@ -3121,6 +3164,76 @@ mod line_blur_rows_tests {
             let t: Image<f32> = image(w, h, &mut rng, false);
             let n = node(&[("angle", angle), ("intensity", intensity), ("tile_x", tile), ("tile_y", 1.0 - tile), ("ofmt", format)]);
             assert_eq!(check(&n, &t, 1.0), Some(way), "{w}x{h} {angle} {intensity}");
+        }
+    }
+
+    /// Where [`box_blur_values`] blurs the values alone, the node on (value, alpha) pairs keeps the alpha, the same 1 or +0
+    /// everywhere, and draws those values in the first channel; where it doesn't, the pairs' alpha changes. Radii below a
+    /// pixel to far past the image, all formats, sizes of a power of two (which the compiled formats sum by a pyramid) and
+    /// not, numbers that are not finite, and odd values.
+    #[test]
+    fn box_blurs_keep_a_constant_alpha() {
+        fn check(n: &Node, t: &Image<f32>, a: f32) -> bool {
+            let pairs = box_blur(n, &Image { w: t.w, h: t.h, px: t.px.iter().map(|&v| [v, a]).collect() });
+            let kept = pairs.px.iter().all(|p| p[1].to_bits() == a.to_bits());
+            let values = box_blur_values(n, t, a);
+            assert_eq!(values.is_some(), kept, "alpha {a} {}x{} {:?}", t.w, t.h, n.nums);
+            if let Some(v) = values {
+                let first = Image { w: pairs.w, h: pairs.h, px: pairs.px.iter().map(|p| p[0]).collect() };
+                assert_eq!(bits(&v), bits(&first), "{}x{} {:?}", t.w, t.h, n.nums);
+            }
+            kept
+        }
+        let node = |nums: &[(&str, f32)]| Node {
+            kind: "box_blur".into(),
+            nums: nums.iter().map(|&(k, v)| (k.to_string(), v)).collect(),
+            ..Default::default()
+        };
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let intensities = [0.0f32, 0.01, 0.4, 1.0, 1.6, 3.0, 10.0, 40.0, 1e30, f32::NAN, f32::INFINITY, -2.5];
+        // blurred alone, and by pairs
+        let mut ways = [0usize; 2];
+        for round in 0..2000 {
+            let (w, h) =
+                if round % 3 == 0 { (1 << rng.below(8), 1 << rng.below(8)) } else { (1 + rng.below(40) as usize, 1 + rng.below(33) as usize) };
+            let intensity = if round % 3 == 1 { intensities[round / 3 % intensities.len()] } else { rng.unit() * rng.unit() * 60.0 };
+            let n = node(&[
+                ("intensity", intensity),
+                ("aspect_x", 0.25 + rng.unit() * 2.0),
+                ("aspect_y", 0.25 + rng.unit() * 2.0),
+                ("tile_x", rng.below(2) as f32),
+                ("tile_y", rng.below(2) as f32),
+                ("ofmt", [0.0, 1.0, 5.0, 6.0, 7.0][rng.below(5) as usize]),
+            ]);
+            let t: Image<f32> = image(w, h, &mut rng, round % 4 == 0);
+            let a = if rng.below(2) == 0 { 1.0 } else { 0.0 };
+            ways[usize::from(!check(&n, &t, a))] += 1;
+        }
+        assert!(ways[0] > 1000 && ways[1] > 20, "{ways:?}");
+        // a radius that isn't finite along one axis only: each axis is looked at
+        for (ax, ay) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::INFINITY, 0.5), (0.5, f32::INFINITY)] {
+            for format in [0.0f32, 6.0] {
+                let t: Image<f32> = image(16, 8, &mut rng, false);
+                let n = node(&[("intensity", 3.0), ("aspect_x", ax), ("aspect_y", ay), ("ofmt", format)]);
+                let (one, zero) = (check(&n, &t, 1.0), check(&n, &t, 0.0));
+                // (a format that holds the pass across may bring it back to one value: there only the pass down surely
+                // changes the alpha)
+                if format == 0.0 || !ay.is_finite() {
+                    assert!(!one && !zero, "{ax} {ay} {format}");
+                }
+            }
+        }
+        // long boxes on large images: sums of many ones in f64, and by a pyramid in the compiled formats
+        for (w, h, intensity, tile, format) in [
+            (2048, 16, 90.0f32, 1.0f32, 6.0f32),
+            (16, 2048, 90.0, 1.0, 5.0),
+            (1024, 64, 40.0, 0.0, 0.0),
+            (300, 700, 77.7, 1.0, 6.0),
+            (512, 512, 3.3, 1.0, 7.0),
+        ] {
+            let t: Image<f32> = image(w, h, &mut rng, false);
+            let n = node(&[("intensity", intensity), ("tile_x", tile), ("tile_y", tile), ("ofmt", format)]);
+            assert!(check(&n, &t, 1.0) && check(&n, &t, 0.0), "{w}x{h} {intensity} {format}");
         }
     }
 
