@@ -3191,7 +3191,7 @@ fn compute_host_node(
             let r = match accelerated.or(grey) {
                 Some(c) => {
                     #[cfg(test)]
-                    if matches!(c, Computed::Grey(..)) {
+                    if matches!(c, Computed::Grey(..) | Computed::Stepped(..)) {
                         grey_tests::GREY_RUNS.with(|n| n.set(n.get() + 1));
                     }
                     c
@@ -5190,7 +5190,14 @@ fn compute_grey(id: u32, n: &Node, ins: &BTreeMap<String, Val>, ctx: &Ctx, steps
             })
         }
         "levels_mid" if all_grey => match grey("in") {
-            Some(t) => crate::atomic::levels_mid_grey(n, t).map(|(t, a)| Computed::Grey(after_compute(t, n, s, hs), a)),
+            Some(t) => {
+                // (in steps when nothing moves the result after)
+                let steps = steps.filter(|_| crate::tex::Texels::width(&t) == s && crate::tex::Texels::height(&t) == hs && !rolls(n));
+                crate::atomic::levels_mid_grey(n, t, steps).map(|r| match r {
+                    crate::tex::GreyOut::F(t, a) => Computed::Grey(after_compute(t, n, s, hs), a),
+                    crate::tex::GreyOut::Q(t) => Computed::Stepped(t),
+                })
+            }
             None => None,
         },
         "blend" if all_grey => match (grey("fg"), grey("bg")) {
@@ -6096,6 +6103,26 @@ mod grey_tests {
             }
         });
         assert!(n > 100, "{n} grey runs");
+    }
+
+    #[test]
+    fn levels_mid_of_steps_from_a_table_is_rgba() {
+        // enough pixels for a table of 8-bit steps (40 x 40) and of 16-bit ones (512 x 512)
+        crate::atomic::STEP_TABLES.with(|n| n.set(0));
+        for set in ["low=0.2 high=0.9 mid=0.3", "out_low=1 out_high=0", "low=0.1 mid=0.7 out_low=-0.2 out_high=1.3", "mid=0.8 out_high_a=0"] {
+            for fmt in ["", " ofmt=5", " ofmt=6"] {
+                same_once(&format!("node 10 levels_mid in=@6 {set}{fmt}\noutput out 10\n"), 40, true);
+                // (node 8 from 8-bit steps, node 10 from its 16-bit ones: too few pixels for a table)
+                same_once(&format!("node 10 levels_mid in=@8 {set}{fmt}\noutput out 10\n"), 40, false);
+            }
+            same_once(&format!("node 10 levels_mid in=@5 {set} ofmt=6\noutput out 10\n"), 512, true);
+        }
+        // moved after, and smaller than its input
+        same_once("node 10 levels_mid in=@6 low=0.2 ofmt=5 tile_x=0.25 tile_y=0.5\noutput out 10\n", 40, true);
+        same_once("node 10 levels_mid in=@6 low=0.2 ofmt=5 osize_log2_x=4 osize_log2_y=4\noutput out 10\n", 40, true);
+        // 7 for each setting, but the third holding floats brings an alpha of 1 to 1.3: computed in RGBA; and the one
+        // moved after (the smaller one reads its input at its own size, 16 x 16: too few pixels)
+        assert_eq!(crate::atomic::STEP_TABLES.with(std::cell::Cell::get), 4 * 7 - 1 + 1);
     }
 
     #[test]

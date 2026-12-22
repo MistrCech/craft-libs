@@ -860,7 +860,8 @@ fn levels_params(n: &Node) -> ([[f32; 5]; 4], bool) {
 
 /// `levels_mid` on a grey image, when its result is grey: the same settings for red, green and blue, and an alpha that
 /// comes out 1 or +0. The result and its alpha.
-pub(crate) fn levels_mid_grey(n: &Node, t: crate::tex::GreyIn) -> Option<(crate::tex::Grey, f32)> {
+pub(crate) fn levels_mid_grey(n: &Node, t: crate::tex::GreyIn, steps: Option<&crate::tex::Steps>) -> Option<crate::tex::GreyOut> {
+    use crate::tex::Texels;
     let (params, float) = levels_params(n);
     let level = move |v: f32, q: &[f32; 5]| if float { levels_value_unbounded(v, q) } else { levels_value(v, q) };
     let [r, g, b, a] = params;
@@ -872,7 +873,55 @@ pub(crate) fn levels_mid_grey(n: &Node, t: crate::tex::GreyIn) -> Option<(crate:
     if !crate::tex::grey_alpha_ok(alpha) {
         return None;
     }
-    Some((t.floats().map(move |v| level(v, &r)), alpha))
+    let (w, h) = (t.width(), t.height());
+    match t {
+        // a value held in steps is one of few: each step's level once, read for every pixel (the same function of the
+        // same value, so the same bits)
+        crate::tex::GreyIn::Q(q) if q.px.len() >= STEP_TABLE_READS * (step_count(q.div)) => {
+            let div = q.div;
+            #[cfg(test)]
+            STEP_TABLES.with(|n| n.set(n.get() + 1));
+            let table = step_table(div, |v| level(v, &r));
+            let of = |k: u16| table.get(usize::from(k)).copied().unwrap_or_else(|| level(f32::from(k) / div, &r));
+            crate::tex::fill_grey_one_alpha(w, h, alpha, |i, out| out.iter_mut().enumerate().for_each(|(j, v)| *v = of(get(&q.px, i + j))), steps)
+        }
+        _ => crate::tex::fill_grey_one_alpha(
+            w,
+            h,
+            alpha,
+            |i, out| {
+                t.texels_into(i, out);
+                out.iter_mut().for_each(|v| *v = level(*v, &r));
+            },
+            steps,
+        ),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// functions of grey values held in steps worked out once per step ([`step_table`])
+    pub(crate) static STEP_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many pixels per step a grey image held in steps has at least for a function of its values to be worked out once
+/// per step ([`step_table`]) rather than once per pixel.
+const STEP_TABLE_READS: usize = 4;
+
+/// The steps `0..=div` a value held in steps of `1 / div` can be (as many as a `u16` holds at most).
+fn step_count(div: f32) -> usize {
+    div.clamp(0.0, f32::from(u16::MAX)) as usize + 1
+}
+
+/// `f` of each step `k as f32 / div` in [`step_count`], worked out over the cores.
+fn step_table(div: f32, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    let mut table = vec![0.0f32; step_count(div)];
+    crate::par::for_each_run_mut(&mut table, 1 << 12, |first, run| {
+        for (k, v) in (first..).zip(run.iter_mut()) {
+            *v = f(f32::from(u16::try_from(k).unwrap_or(u16::MAX)) / div);
+        }
+    });
+    table
 }
 
 /// Exact output steps for every input step of a packed grey levels node.
@@ -1712,6 +1761,22 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_of_steps_past_the_table_are_worked_out() {
+        // steps of 1/255 up to 600 (more than the table's 256): each pixel's level as of its value
+        let q = crate::tex::Grey16 { w: 64, h: 64, px: (0..64 * 64).map(|i| (i * 7 % 601) as u16).collect(), div: 255.0, alpha: 1.0 };
+        let mut n = Node { kind: "levels_mid".into(), ..Default::default() };
+        n.nums.extend([("low".to_string(), 0.1), ("high".to_string(), 0.8), ("mid".to_string(), 0.3)]);
+        let ([r, ..], _) = levels_params(&n);
+        STEP_TABLES.with(|n| n.set(0));
+        let Some(crate::tex::GreyOut::F(g, a)) = levels_mid_grey(&n, crate::tex::GreyIn::Q(&q), None) else { panic!("not grey") };
+        assert_eq!(STEP_TABLES.with(std::cell::Cell::get), 1);
+        assert_eq!(a.to_bits(), 1.0f32.to_bits());
+        for (k, v) in q.px.iter().zip(&g.px) {
+            assert_eq!(v.to_bits(), levels_value_unbounded(f32::from(*k) / 255.0, &r).to_bits(), "{k}");
+        }
+    }
 
     #[test]
     fn stepped_reads_and_doubled_columns_are_what_they_replace() {
