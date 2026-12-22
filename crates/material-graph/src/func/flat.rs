@@ -106,6 +106,21 @@ enum FOp {
     Pos {
         d: u32,
     },
+    /// an ordering of two single numbers: 1 where it holds, else 0
+    Cmp {
+        op: B,
+        d: u32,
+        a: u32,
+        b: u32,
+    },
+    /// a branch both ways: `a`'s lanes where the condition `c` (1 or 0) holds, else `b`'s
+    Select {
+        d: u32,
+        c: u32,
+        a: u32,
+        b: u32,
+        n: u8,
+    },
 }
 
 impl FOp {
@@ -127,7 +142,23 @@ impl FOp {
             FOp::Gather { d, from, n } => (from.into_iter().take(n.into()).collect(), d, n.into()),
             FOp::Sample { d, at, grey, .. } => (vec![at, at + 1], d, if grey { 1 } else { 4 }),
             FOp::Pos { d } => (Vec::new(), d, 2),
+            FOp::Cmp { d, a, b, .. } => (vec![a, b], d, 1),
+            FOp::Select { d, c, a, b, n } => {
+                let n = u32::from(n);
+                (std::iter::once(c).chain(a..a + n).chain(b..b + n).collect(), d, n)
+            }
         }
+    }
+}
+
+/// What an ordering gives of `p` and `q`, as the interpreter compares two single numbers.
+#[inline(always)]
+fn holds(op: B, p: f64, q: f64) -> bool {
+    match op {
+        B::Lt => p < q,
+        B::Le => p <= q,
+        B::Gt => p > q,
+        _ => p >= q,
     }
 }
 
@@ -281,6 +312,13 @@ fn wide_op<const SINGLE: bool>(op: &FOp, s: &mut [f64], pos: &[[f64; 2]], env: &
             put_row::<SINGLE>(s, d, &x, m);
             put_row::<SINGLE>(s, d + 1, &y, m);
         }
+        FOp::Cmp { op, d, a, b } => put2::<SINGLE>(s, d, m, (&row(s, a), &row(s, b)), |p, q| if holds(op, p, q) { 1.0 } else { 0.0 }),
+        FOp::Select { d, c, a, b, n } => {
+            let c = row(s, c);
+            for k in 0..u32::from(n) {
+                put3::<SINGLE>(s, d + k, m, (&c, &row(s, a + k), &row(s, b + k)), |c, p, q| if c != 0.0 { p } else { q });
+            }
+        }
     }
 }
 
@@ -431,12 +469,32 @@ fn lanes2(a: u8, b: u8) -> Option<u8> {
     }
 }
 
-/// Where each register's lanes start among the slots, and how many it has.
-struct Regs(Vec<(u32, u8)>);
+/// What a register holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Int,
+    Float,
+    /// a truth value, 1 or 0 in one lane
+    Truth,
+}
+
+/// Where each register's lanes start among the slots, how many it has and what it holds.
+struct Regs(Vec<(u32, u8, Kind)>);
 
 impl Regs {
+    /// A number register.
     fn reg(&self, j: u32) -> Option<(u32, u8)> {
-        self.0.get(j as usize).copied().filter(|r| r.0 != NONE)
+        self.0.get(j as usize).copied().filter(|r| r.0 != NONE && r.2 != Kind::Truth).map(|r| (r.0, r.1))
+    }
+
+    /// A register of floats.
+    fn float(&self, j: u32) -> Option<(u32, u8)> {
+        self.0.get(j as usize).copied().filter(|r| r.0 != NONE && r.2 == Kind::Float).map(|r| (r.0, r.1))
+    }
+
+    /// A truth register's slot.
+    fn truth(&self, j: u32) -> Option<u32> {
+        self.0.get(j as usize).copied().filter(|r| r.0 != NONE && r.2 == Kind::Truth).map(|r| r.0)
     }
 
     fn src(&self, j: u32) -> Option<(Src, u8)> {
@@ -447,29 +505,20 @@ impl Regs {
 /// Make `p` straight for the binding `frame` last ran (`values`, `images` from it), if its shape allows. Every register the
 /// shape names must hold what the last run computed: the result of a successful run in this binding.
 pub(super) fn build(p: &Prog, c: &Code, shape: &FlatShape, env: &FnEnv, values: &[Value], images: Option<&[Option<usize>]>) -> Option<Flat> {
-    let mut at = vec![(NONE, 0u8); c.insts.len()];
-    let mut slots = Vec::new();
-    for &u in &shape.uniforms {
-        if let Some(Value::Num(n)) = values.get(u as usize) {
-            *at.get_mut(u as usize)? = (slots.len() as u32, n.lanes);
-            slots.extend(n.v.iter().take(n.lanes as usize));
-        }
-    }
-    for &i in &shape.order {
-        match values.get(i as usize)? {
-            Value::Num(Num { lanes: lanes @ 1..=4, int: false, .. }) => {
-                *at.get_mut(i as usize)? = (slots.len() as u32, *lanes);
-                slots.resize(slots.len() + *lanes as usize, 0.0);
-            }
-            _ => return None,
-        }
-    }
-    let regs = Regs(at);
+    let (regs, mut slots) = registers(c, shape, values)?;
     let mut ops = Vec::with_capacity(shape.order.len());
     for &i in &shape.order {
         let inst = c.insts.get(i as usize)?;
-        let (d, n) = regs.reg(i)?;
         let [a, b, e, _] = inst.ins;
+        if let Op::Bin(op @ (B::Lt | B::Le | B::Gt | B::Ge)) = inst.op {
+            let ((x, la), (y, lb)) = (regs.reg(a)?, regs.reg(b)?);
+            if la != 1 || lb != 1 {
+                return None;
+            }
+            ops.push(FOp::Cmp { op, d: regs.truth(i)?, a: x, b: y });
+            continue;
+        }
+        let (d, n) = regs.reg(i)?;
         let op = match inst.op {
             Op::Bin(op) => bin_op(&regs, op, d, n, a, b)?,
             Op::Un(op) => {
@@ -509,12 +558,79 @@ pub(super) fn build(p: &Prog, c: &Code, shape: &FlatShape, env: &FnEnv, values: 
                 FOp::Gather { d, from: [x, x + 1, x + 2, x + 3], n }
             }
             Op::Pos if n == 2 => FOp::Pos { d },
+            Op::If => if_op(&regs, shape, values, d, n, [a, b, e])?,
             _ => return None,
         };
         ops.push(op);
     }
     let (out, out_lanes) = regs.reg(c.out)?;
-    Some(Flat { ops, slots, out, out_lanes, single: p.single, wide: None })
+    Some(Flat { ops: needed(ops, slots.len(), out, out_lanes), slots, out, out_lanes, single: p.single, wide: None })
+}
+
+/// The registers of `shape` and the slots they start with: those that hold for the binding filled in from `values`.
+fn registers(c: &Code, shape: &FlatShape, values: &[Value]) -> Option<(Regs, Vec<f64>)> {
+    let mut at = vec![(NONE, 0u8, Kind::Float); c.insts.len()];
+    let mut slots = Vec::new();
+    for &u in &shape.uniforms {
+        let (lanes, kind, v) = match values.get(u as usize) {
+            Some(Value::Num(n)) => (n.lanes, if n.int { Kind::Int } else { Kind::Float }, n.v),
+            Some(Value::Bool(t)) => (1, Kind::Truth, [if *t { 1.0 } else { 0.0 }; 4]),
+            _ => continue,
+        };
+        *at.get_mut(u as usize)? = (slots.len() as u32, lanes, kind);
+        slots.extend(v.iter().take(lanes as usize));
+    }
+    for &i in &shape.order {
+        let (lanes, kind) = match values.get(i as usize)? {
+            Value::Num(Num { lanes: lanes @ 1..=4, int: false, .. }) => (*lanes, Kind::Float),
+            Value::Bool(_) => (1, Kind::Truth),
+            _ => return None,
+        };
+        *at.get_mut(i as usize)? = (slots.len() as u32, lanes, kind);
+        slots.resize(slots.len() + lanes as usize, 0.0);
+    }
+    Some((Regs(at), slots))
+}
+
+/// A branch of floats both ways the same size, into `d` of `n` lanes: the way taken where the condition holds for the
+/// binding, else both ways and a choice at each pixel.
+fn if_op(regs: &Regs, shape: &FlatShape, values: &[Value], d: u32, n: u8, [c, a, b]: [u32; 3]) -> Option<FOp> {
+    let ((x, la), (y, lb)) = (regs.float(a)?, regs.float(b)?);
+    if la != n || lb != n {
+        return None;
+    }
+    let t = regs.truth(c)?;
+    Some(match values.get(c as usize) {
+        Some(Value::Bool(holds)) if shape.uniforms.binary_search(&c).is_ok() => {
+            let x = if *holds { x } else { y };
+            FOp::Gather { d, from: [x, x + 1, x + 2, x + 3], n }
+        }
+        _ => FOp::Select { d, c: t, a: x, b: y, n },
+    })
+}
+
+/// The operations of `ops` the result's lanes (`out`, `lanes` of them) need: none that only a way not taken read.
+fn needed(ops: Vec<FOp>, slots: usize, out: u32, lanes: u8) -> Vec<FOp> {
+    let mut need = vec![false; slots];
+    for i in out..out + u32::from(lanes) {
+        if let Some(f) = need.get_mut(i as usize) {
+            *f = true;
+        }
+    }
+    let mut keep: Vec<FOp> = Vec::with_capacity(ops.len());
+    for op in ops.into_iter().rev() {
+        let (reads, d, k) = op.slots();
+        if (d..d + k).any(|i| get_flag(&need, i)) {
+            for i in reads {
+                if let Some(f) = need.get_mut(i as usize) {
+                    *f = true;
+                }
+            }
+            keep.push(op);
+        }
+    }
+    keep.reverse();
+    keep
 }
 
 /// A binary operation into `d` of `n` lanes: the scalar ones of their own, the rest lane by lane.
@@ -604,6 +720,11 @@ fn sample_op(c: &Code, inst: &Inst, regs: &Regs, d: u32, n: u8, env: &FnEnv, ima
 }
 
 impl Flat {
+    #[cfg(test)]
+    pub(super) fn ops(&self) -> usize {
+        self.ops.len()
+    }
+
     /// The function's value at `pos` in the environment the frame is bound to.
     pub(super) fn run(&mut self, env: &FnEnv, pos: [f64; 2]) -> Value {
         let single = self.single;
@@ -696,6 +817,17 @@ impl Flat {
                 FOp::Pos { d } => {
                     put(s, d as usize, pos[0]);
                     put(s, d as usize + 1, pos[1]);
+                }
+                FOp::Cmp { op, d, a, b } => {
+                    let x = if holds(op, get(s, a), get(s, b)) { 1.0 } else { 0.0 };
+                    put(s, d as usize, x);
+                }
+                FOp::Select { d, c, a, b, n } => {
+                    let from = if get(s, c) != 0.0 { a } else { b };
+                    for k in 0..u32::from(n) {
+                        let x = get(s, from + k);
+                        put(s, (d + k) as usize, x);
+                    }
                 }
             }
         }

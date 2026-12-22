@@ -87,6 +87,15 @@ pub(super) struct Counts {
 }
 
 impl Frame {
+    /// How many operations the frame's straight run has, once it has one.
+    #[cfg(test)]
+    pub(super) fn straight_ops(&self) -> Option<usize> {
+        match &self.flat {
+            FlatState::Ready(f) => Some(f.ops()),
+            _ => None,
+        }
+    }
+
     fn new(c: &Code, kids: usize) -> Frame {
         let mut values = vec![NO_VALUE.clone(); c.insts.len()];
         let mut stamps: Vec<_> = c.floor.iter().copied().map(u64::from).collect();
@@ -202,11 +211,22 @@ impl Prog {
         {
             *runs += 1;
             if *runs >= 2 || c.flat.is_none() {
-                let flat = c.flat.as_ref().and_then(|shape| super::flat::build(self, c, shape, env, &fr.values, fr.images.as_deref()));
+                let flat = c
+                    .flat
+                    .as_ref()
+                    .filter(|shape| self.fill(c, shape, env, fr))
+                    .and_then(|shape| super::flat::build(self, c, shape, env, &fr.values, fr.images.as_deref()));
                 fr.flat = flat.map_or(FlatState::Off, |f| FlatState::Ready(Box::new(f)));
             }
         }
         r
+    }
+
+    /// Every register a straight run of `shape` reads computed for the run just made: what a branch not taken there skipped,
+    /// at the same pixel (a function with branches that runs straight has nothing that changes as it runs). Whether that
+    /// went through: a failure leaves the binding to the interpreter.
+    fn fill(&self, c: &Code, shape: &super::code::FlatShape, env: &FnEnv, fr: &mut Frame) -> bool {
+        shape.uniforms.iter().chain(&shape.order).all(|&i| ensure(self, c, i as usize, env, fr).is_ok())
     }
 
     /// [`Prog::run_bound`] at each of `pos` in turn, giving `each(k, result)` for the `k`-th, and leaving the frame as those

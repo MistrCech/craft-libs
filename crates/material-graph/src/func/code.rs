@@ -79,8 +79,8 @@ pub struct Code {
 }
 
 /// The part of a function that changes from pixel to pixel, for a function that can run it straight: no variables, loops,
-/// random numbers, branches or calls (but in the first part of a sequence that is the same at every pixel), and
-/// operations [`super::flat`] does. `order` holds those nodes in order (operands
+/// random numbers or calls (but in the first part of a sequence that is the same at every pixel), branches only in a
+/// function without any of those, and operations [`super::flat`] does. `order` holds those nodes in order (operands
 /// first), `uniforms` the nodes they read that hold for a whole binding.
 pub struct FlatShape {
     pub order: Vec<u32>,
@@ -307,6 +307,8 @@ fn flat_shape(c: &Code) -> Option<FlatShape> {
     if *floor.get(c.out as usize)? != FLOOR_RUN {
         return None;
     }
+    // a branch runs both ways straight, so working out the way not taken must change nothing and read nothing that changes
+    let pure = c.insts.iter().all(|inst| own_class(inst.op) <= Class::Run);
     let mut seen = vec![false; c.insts.len()];
     let (mut order, mut uniforms, mut todo) = (Vec::new(), Vec::new(), vec![c.out]);
     while let Some(i) = todo.pop() {
@@ -326,7 +328,7 @@ fn flat_shape(c: &Code) -> Option<FlatShape> {
         let inst = c.insts.get(i as usize)?;
         let ins = match *through.get(i as usize)? {
             Some(b) => [b, NONE, NONE, NONE],
-            None if flat_op(c, inst) => inst.ins,
+            None if flat_op(c, inst) && (pure || inst.op != Op::If) => inst.ins,
             None => return None,
         };
         order.push(i);
@@ -367,12 +369,30 @@ fn flat_op(c: &Code, inst: &Inst) -> bool {
     use super::{B, U};
     match inst.op {
         Op::Bin(b) => {
-            matches!(b, B::Add | B::Sub | B::Mul | B::Div | B::DivLarge | B::Mod | B::Pow | B::Min | B::Max | B::Atan2 | B::Atan2Approx | B::Step)
+            matches!(
+                b,
+                B::Add
+                    | B::Sub
+                    | B::Mul
+                    | B::Div
+                    | B::DivLarge
+                    | B::Mod
+                    | B::Pow
+                    | B::Min
+                    | B::Max
+                    | B::Atan2
+                    | B::Atan2Approx
+                    | B::Step
+                    | B::Lt
+                    | B::Le
+                    | B::Gt
+                    | B::Ge
+            )
         }
         Op::Un(u) => !matches!(u, U::Not | U::Length | U::Normalize),
         Op::Swizzle => c.swizzles.get(inst.x as usize).is_some_and(Option::is_some),
         Op::Vec(_, int) => !int,
-        Op::Clamp | Op::Lerp | Op::Smooth | Op::SampleGray | Op::SampleColor | Op::Pos => true,
+        Op::Clamp | Op::Lerp | Op::Smooth | Op::SampleGray | Op::SampleColor | Op::Pos | Op::If => true,
         _ => false,
     }
 }
