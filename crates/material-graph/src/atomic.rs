@@ -1485,15 +1485,22 @@ fn prof(name: &str) -> Option<crate::profile::Span> {
     crate::profile::enabled().then(|| crate::profile::span(name))
 }
 
+/// Rows of the input [`transposed`] reads at a time across a run's columns: the lines read stay in the first level cache
+/// while each column takes its pixel from them. (2048 square, one thread: 20.6 ms a column at a time, 6.9 ms in blocks
+/// of 16, 11 ms and more in bigger ones.)
+const TRANSPOSE_BLOCK: usize = 16;
+
 fn transposed<P: Pixel>(t: &Image<P>) -> Image<P> {
     let mut px = vec![P::NONE; t.px.len()];
     // whole result rows (input columns) to each thread: the runs start on a row
     let h = t.h.max(1);
     crate::par::for_each_run_mut(&mut px, h * 16, |start, chunk| {
-        for (r, line) in chunk.chunks_mut(h).enumerate() {
-            let col = start / h + r;
-            for (y, d) in line.iter_mut().enumerate() {
-                *d = t.px_at(y * t.w + col);
+        for y0 in (0..h).step_by(TRANSPOSE_BLOCK) {
+            for (r, line) in chunk.chunks_mut(h).enumerate() {
+                let col = start / h + r;
+                for (y, d) in line.iter_mut().enumerate().skip(y0).take(TRANSPOSE_BLOCK) {
+                    *d = t.px_at(y * t.w + col);
+                }
             }
         }
     });
