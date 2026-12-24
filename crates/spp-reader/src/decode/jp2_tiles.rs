@@ -9,6 +9,7 @@ use super::DecodeError;
 use super::image::PixelFormat;
 use crate::container::bytes::ByteReader;
 use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
+use rayon::prelude::*;
 
 const RECORD: &str = "resource image";
 const RECORD_ALIGN: usize = 8;
@@ -68,7 +69,68 @@ fn decode_tile(jp2: &[u8], w: usize, h: usize) -> Result<(u32, u32, Vec<Vec<f32>
     .unwrap_or_else(|_| Err(invalid("JPEG 2000 decoder failed")))
 }
 
+/// One tile record: where it lands and its JP2 bytes.
+struct Record<'a> {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    jp2: &'a [u8],
+}
+
+/// The records of the payload up to the first that cannot be read or falls outside the image, and that one's error.
+fn records(payload: &[u8], tiles: usize, width: usize, height: usize) -> (Vec<Record<'_>>, Option<DecodeError>) {
+    let mut r = ByteReader::new(payload);
+    let mut out = Vec::new();
+    let mut next = || -> Result<Record<'_>, DecodeError> {
+        r.seek(r.pos().next_multiple_of(RECORD_ALIGN)).map_err(DecodeError::truncated(RECORD))?;
+        let (x0, y0, x1, y1) = (read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?);
+        let len = usize::try_from(r.u64_le().map_err(DecodeError::truncated(RECORD))?).map_err(|_| invalid("tile length"))?;
+        let jp2 = r.bytes(len).map_err(DecodeError::truncated(RECORD))?;
+        if x1 <= x0 || y1 <= y0 || x1 > width || y1 > height {
+            return Err(invalid(format!("tile {x0},{y0}..{x1},{y1} outside the image")));
+        }
+        Ok(Record { x0, y0, x1, y1, jp2 })
+    };
+    for _ in 0..tiles {
+        match next() {
+            Ok(record) => out.push(record),
+            Err(e) => return (out, Some(e)),
+        }
+    }
+    (out, None)
+}
+
+/// One tile decoded into its packed rows (`channels` samples of `sample` bytes per pixel, little endian).
+fn pack_tile(record: &Record, channels: usize, sample: usize, max: f32) -> Result<Vec<u8>, DecodeError> {
+    let (w, h, components) = decode_tile(record.jp2, record.x1 - record.x0, record.y1 - record.y0)?;
+    if (w as usize, h as usize) != (record.x1 - record.x0, record.y1 - record.y0) {
+        return Err(invalid(format!("tile holds {w}x{h} pixels")));
+    }
+    let opaque_only = channels == 4 && components.len() == 3;
+    if components.len() != channels && !opaque_only {
+        return Err(invalid(format!("tile holds {} components for {} channels", components.len(), channels)));
+    }
+    let mut packed = vec![0u8; w as usize * h as usize * channels * sample];
+    for (at, pixel) in packed.chunks_exact_mut(channels * sample).enumerate() {
+        for (c, target) in pixel.chunks_exact_mut(sample).enumerate() {
+            let value = match components.get(c) {
+                Some(samples) => samples.get(at).copied().ok_or_else(|| invalid("tile samples missing"))?,
+                None => max,
+            };
+            let value = (value.round().clamp(0.0, max) as u32).to_le_bytes();
+            for (t, v) in target.iter_mut().zip(value) {
+                *t = v;
+            }
+        }
+    }
+    Ok(packed)
+}
+
 /// Decodes all tiles into tightly packed rows of `raw_size` bytes, little endian.
+///
+/// The tiles decode side by side, in runs holding at most the image's area (tiles of a file may overlap), and land in
+/// file order: the result and the first error are the same as decoding them one after another.
 pub(super) fn decode(
     payload: &[u8],
     tiles: usize,
@@ -86,46 +148,36 @@ pub(super) fn decode(
     }
     let max = ((1u32 << (sample * 8)) - 1) as f32;
     let mut out = vec![0u8; raw_size];
-    let mut r = ByteReader::new(payload);
-    for _ in 0..tiles {
-        r.seek(r.pos().next_multiple_of(RECORD_ALIGN)).map_err(DecodeError::truncated(RECORD))?;
-        let (x0, y0, x1, y1) = (read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?);
-        let len = usize::try_from(r.u64_le().map_err(DecodeError::truncated(RECORD))?).map_err(|_| invalid("tile length"))?;
-        let jp2 = r.bytes(len).map_err(DecodeError::truncated(RECORD))?;
-        if x1 <= x0 || y1 <= y0 || x1 > width || y1 > height {
-            return Err(invalid(format!("tile {x0},{y0}..{x1},{y1} outside the image")));
-        }
-        let (w, h, components) = decode_tile(jp2, x1 - x0, y1 - y0)?;
-        if (w as usize, h as usize) != (x1 - x0, y1 - y0) {
-            return Err(invalid(format!("tile holds {w}x{h} pixels")));
-        }
-        let opaque_only = channels == 4 && components.len() == 3;
-        if components.len() != channels && !opaque_only {
-            return Err(invalid(format!("tile holds {} components for {} channels", components.len(), channels)));
-        }
-        for row in 0..h as usize {
-            let Some(line) = out.get_mut((y0 + row) * pitch..(y0 + row + 1) * pitch) else {
-                return Err(invalid("tile row outside the image"));
-            };
-            let Some(line) = line.get_mut(x0 * channels * sample..x1 * channels * sample) else {
-                return Err(invalid("tile column outside the image"));
-            };
-            for (col, pixel) in line.chunks_exact_mut(channels * sample).enumerate() {
-                for (c, target) in pixel.chunks_exact_mut(sample).enumerate() {
-                    let at = row * w as usize + col;
-                    let value = match components.get(c) {
-                        Some(samples) => samples.get(at).copied().ok_or_else(|| invalid("tile samples missing"))?,
-                        None => max,
-                    };
-                    let value = (value.round().clamp(0.0, max) as u32).to_le_bytes();
-                    for (t, v) in target.iter_mut().zip(value) {
-                        *t = v;
-                    }
-                }
+    let (records, unreadable) = records(payload, tiles, width, height);
+    let area = (width * height).max(1);
+    let mut rest = &records[..];
+    while !rest.is_empty() {
+        let mut held = 0;
+        let run = rest.iter().take_while(|t| {
+            held += (t.x1 - t.x0) * (t.y1 - t.y0);
+            held <= area
+        });
+        let (run, after) = rest.split_at(run.count().max(1));
+        rest = after;
+        let packed: Vec<_> = run.par_iter().map(|t| pack_tile(t, channels, sample, max)).collect();
+        for (t, packed) in run.iter().zip(packed) {
+            let packed = packed?;
+            let row_bytes = (t.x1 - t.x0) * channels * sample;
+            for (row, source) in packed.chunks_exact(row_bytes).enumerate() {
+                let Some(line) = out.get_mut((t.y0 + row) * pitch..(t.y0 + row + 1) * pitch) else {
+                    return Err(invalid("tile row outside the image"));
+                };
+                let Some(line) = line.get_mut(t.x0 * channels * sample..t.x1 * channels * sample) else {
+                    return Err(invalid("tile column outside the image"));
+                };
+                line.copy_from_slice(source);
             }
         }
     }
-    Ok(out)
+    match unreadable {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 #[cfg(test)]
