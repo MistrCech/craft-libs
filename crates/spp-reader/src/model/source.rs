@@ -81,7 +81,7 @@ pub struct ReferenceSource {
     pub mode: u64,
     /// `alphaMatte`: 0 reads the anchor's channel as it is; 1 (seen only on masks reading their own layer's content
     /// anchor, BaseColor bound) matches the original only as the anchor's coverage, not its colour (Inferred from one
-    /// file: USV2_BadDragon, logo masks).
+    /// file's logo masks).
     pub alpha_matte: u64,
 }
 
