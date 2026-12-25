@@ -486,6 +486,31 @@ impl Font {
     /// Lay out text (lines split at '\n') as polygons in pixel space.
     /// `size`: em height in pixels; `align`: 0 left, 1 centre, 2 right; the block is centred on (0, 0) and moved by `xf`.
     pub fn layout(&self, text: &str, size: f32, align: u32, spacing: f32, line_spacing: f32, xf: &Xf) -> Vec<Poly> {
+        self.lay_out(text, size, align, spacing, line_spacing, xf, false)
+    }
+
+    /// [`Font::layout`] as compiled font graphs place text: the first line's baseline at the origin, and a centred line
+    /// starting half its ink's width before it (its first and last side bearings do not count).
+    pub fn layout_on_baseline(&self, text: &str, size: f32, align: u32, spacing: f32, line_spacing: f32, xf: &Xf) -> Vec<Poly> {
+        self.lay_out(text, size, align, spacing, line_spacing, xf, true)
+    }
+
+    /// The side bearings of a line (ems): how much wider its advances are than its ink.
+    fn side_bearings(&self, line: &str) -> f32 {
+        // outlines are flattened to a tenth of a unit
+        const UNITS: f32 = 1000.0;
+        let ink = |ch: char| {
+            let polys = self.glyph_polys(ch, 0.0, &Xf::scale(UNITS, UNITS));
+            let xs = polys.iter().flat_map(|p| &p.pts).map(|p| p[0] / UNITS);
+            xs.fold(None, |e: Option<(f32, f32)>, x| Some(e.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x)))))
+        };
+        let before = line.chars().next().and_then(ink).map_or(0.0, |(lo, _)| lo);
+        let after = line.chars().last().and_then(|ch| Some(self.advance(ch) - ink(ch)?.1)).unwrap_or(0.0);
+        before + after
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out(&self, text: &str, size: f32, align: u32, spacing: f32, line_spacing: f32, xf: &Xf, on_baseline: bool) -> Vec<Poly> {
         let lines: Vec<&str> = text.split('\n').collect();
         let lh = self.line_height() * line_spacing;
         let block_h = lh * lines.len() as f32;
@@ -502,7 +527,13 @@ impl Font {
             } else if align == 2 {
                 pen += self.text_width(lines.iter().max_by_key(|l| l.chars().count()).unwrap_or(&""), spacing) * 0.5;
             }
-            let base_y = (li as f32 + 0.5) * lh - block_h * 0.5 + self.ascent() * 0.35;
+            let mut base_y = (li as f32 + 0.5) * lh - block_h * 0.5 + self.ascent() * 0.35;
+            if on_baseline {
+                base_y = li as f32 * lh;
+                if align == 1 {
+                    pen += self.side_bearings(line) * 0.5;
+                }
+            }
             for ch in line.chars() {
                 let local = Xf::translate(0.0, base_y).then(Xf::scale(size, size)).then(*xf);
                 out.extend(self.glyph_polys(ch, pen, &local));

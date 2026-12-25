@@ -262,10 +262,10 @@ fn param(out: &mut String, key: &str, v: Option<&Value>, lanes: &[&str], desc: &
         }
         Some(Value::Expr(e)) => {
             if lanes.is_empty() {
-                let _ = write!(out, " fn.{key}=\"{}\"", fns.function(e, desc, None));
+                let _ = write!(out, " fn.{key}=\"{}\"", fns.scaled_function(e, desc, None, scale));
             } else {
                 for (k, l) in lanes.iter().enumerate() {
-                    let _ = write!(out, " fn.{key}_{l}=\"{}\"", fns.function(e, desc, Some(k)));
+                    let _ = write!(out, " fn.{key}_{l}=\"{}\"", fns.scaled_function(e, desc, Some(k), scale));
                 }
             }
         }
@@ -671,17 +671,37 @@ fn transform(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
 /// The sfnt version of a font with OpenType (CFF) outlines.
 const OPENTYPE_CFF: &[u8] = b"OTTO";
 
-/// Text drawn with the font stored in the graph: the text from the graph input it names, position (an offset from the
-/// middle, y up), size and alignment as the graph runtime's `text` node takes them.
+/// The height of a TrueType font's line in ems, ascender to descender (`hhea`).
+fn line_ems(ttf: &[u8]) -> Option<f32> {
+    let u16_at = |at: usize| Some(u16::from_be_bytes(ttf.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    // a table's record: tag, checksum, offset, length
+    let table = |tag: &[u8; 4]| {
+        let mut records = ttf.get(12..)?.as_chunks::<16>().0.iter().take(usize::from(u16_at(4)?));
+        let record = records.find(|r| r.starts_with(tag))?;
+        Some(u32::from_be_bytes(record.get(8..12)?.try_into().ok()?) as usize)
+    };
+    let (head, hhea) = (table(b"head")?, table(b"hhea")?);
+    let units = f32::from(u16_at(head.checked_add(18)?)?);
+    let signed = |at: usize| Some(f32::from(u16_at(hhea.checked_add(at)?)? as i16));
+    let line = (signed(4)? - signed(6)?) / units;
+    (line.is_finite() && line > 0.0).then_some(line)
+}
+
+/// Text drawn with the font stored in the graph: the text from the graph input it names, position (the baseline's
+/// offset from the middle, y down) and alignment as the graph runtime's `text` node takes them. The size is the font's
+/// line, ascender to descender, where the runtime's is its em (measured on one font, Metamorphous, whose line is 1.25 em).
 fn text(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
     let (desc, asm) = (cx.desc, cx.asm);
-    // the position's y counts up the image (measured on Day 7: the label's text sits 0.1 of the tip lower otherwise)
-    let mut l = String::from("text y_up=1");
+    // the position is the baseline's, y down the image (measured on two texts of different sizes to 0.0003 of the tip;
+    // one font graph had been read as y up before, which looks the same at one size)
+    let mut l = String::from("text baseline=1");
     let font = match a.param("font") {
         Some(Value::Const(w)) => w.first().copied(),
         _ => None,
     };
-    match font.and_then(|off| asm.embedded_font(off).map(|ttf| (off, ttf))) {
+    let font = font.and_then(|off| asm.embedded_font(off).map(|ttf| (off, ttf)));
+    let mut ems = 1.0;
+    match font {
         // the graph runtime reads TrueType outlines only: an OpenType (CFF) face draws with the built-in one instead of
         // failing the render (font_segment14)
         Some((_, ttf)) if ttf.starts_with(OPENTYPE_CFF) => {
@@ -693,6 +713,7 @@ fn text(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
                 cx.embedded.push((file.clone(), ttf.to_vec()));
             }
             l += &format!(" font=\"{file}\"");
+            ems = line_ems(ttf).map_or(1.0, |line| 1.0 / line);
         }
         None => cx.warnings.push(format!("node {}: the text's font is not understood (the built-in face draws it)", a.index)),
     }
@@ -716,7 +737,7 @@ fn text(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
         }
         _ => {}
     }
-    param(&mut l, "size", a.param("fontsize"), &[], desc, cx.fns, 1.0);
+    param(&mut l, "size", a.param("fontsize"), &[], desc, cx.fns, ems);
     match a.param("alignment") {
         Some(Value::Const(w)) => l += &format!(" align={}", w.first().copied().unwrap_or(1)),
         v => param(&mut l, "align", v, &[], desc, cx.fns, 1.0),

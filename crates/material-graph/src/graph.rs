@@ -121,7 +121,7 @@ pub const SPECS: &[Spec] = &[
         "text",
         [],
         [],
-        "text: text=\"...\" font=\"face.ttf\" (optional) size x y (y_up=1: y counts up) align (0 left 1 centre 2 right) spacing line_spacing rotation value"
+        "text: text=\"...\" font=\"face.ttf\" (optional) size x y (y_up=1: y counts up) baseline (1: the first line's baseline at x, y instead of the block's middle) align (0 left 1 centre 2 right) spacing line_spacing rotation value"
     ),
     s!(
         "channel_shuffle",
@@ -4886,11 +4886,16 @@ fn compute_text(id: u32, n: &Node, ctx: &Ctx) -> Result<Tex, Error> {
         None => crate::font::Font::Builtin,
     };
     let text = n.strs.get("text").cloned().unwrap_or_default();
-    // compiled font graphs count the position's y up the image
     let y = if f("y_up", 0.0) > 0.5 { -f("y", 0.0) } else { f("y", 0.0) };
     let xf = crate::vector::Xf::rotate(f("rotation", 0.0).to_radians())
         .then(crate::vector::Xf::translate((0.5 + f("x", 0.0)) * s as f32, (0.5 + y) * hs as f32));
-    let polys = font.layout(&text, f("size", 0.2).max(0.001) * hs as f32, f("align", 1.0) as u32, f("spacing", 0.0), f("line_spacing", 1.0), &xf);
+    let (size, line_spacing) = (f("size", 0.2).max(0.001) * hs as f32, f("line_spacing", 1.0));
+    let (align, spacing) = (f("align", 1.0) as u32, f("spacing", 0.0));
+    let polys = if f("baseline", 0.0) > 0.5 {
+        font.layout_on_baseline(&text, size, align, spacing, line_spacing, &xf)
+    } else {
+        font.layout(&text, size, align, spacing, line_spacing, &xf)
+    };
     let mask = crate::vector::fill(&polys, s, hs, false);
     let v = f("value", 1.0);
     let mut t = Tex::solid(s, hs, [0.0, 0.0, 0.0, 1.0]);

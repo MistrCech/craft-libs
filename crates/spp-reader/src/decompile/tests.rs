@@ -136,6 +136,17 @@ mod values {
     }
 
     #[test]
+    fn a_scaled_function_multiplies_its_result() {
+        let mut fns = Functions::default();
+        // inputat1 #4, as above; the scale is the last thing done to it
+        fns.values = vec![ValueNode { offset: 3, words: 2, expr: pair(), source: 0, seed: None, reads_images: false, inputs: Vec::new() }];
+        let read = expr(&[0x0503_0001, 4]);
+        let (plain, scaled) = (fns.function(&read, &description(), None), fns.scaled_function(&read, &description(), None, 0.8));
+        assert!(!body(&fns, &plain).contains("f_mul"), "{}", body(&fns, &plain));
+        assert!(body(&fns, &scaled).contains("f_float v=0.8\n") && body(&fns, &scaled).contains(" f_mul "), "{}", body(&fns, &scaled));
+    }
+
+    #[test]
     fn a_value_from_an_image_is_computed_in_a_host_through_slots_after_its_own() {
         let mut fns = Functions::default();
         fns.values = vec![ValueNode { offset: 3, words: 2, expr: pair(), source: 0, seed: None, reads_images: true, inputs: vec![7, 9] }];
@@ -300,13 +311,37 @@ fn text_description() -> Description {
 #[test]
 fn a_text_node_draws_its_text_input_with_the_stored_truetype_font_or_else_the_built_in_face() {
     let d = super::decompile(&text_description(), &Assembly::parse(&one_text([0, 1, 0, 0])).unwrap(), 64);
-    assert!(d.text.contains("node 1 text y_up=1 font=\"font_4.ttf\" fn.text="), "{}", d.text);
+    assert!(d.text.contains("node 1 text baseline=1 font=\"font_4.ttf\" fn.text="), "{}", d.text);
     assert!(d.text.contains("resource font_4.ttf ") && d.text.contains("input_value name=\"text\" type=9 v=\"Ab\""), "{}", d.text);
     assert!(!d.text.contains("expose \"text\""), "a text has no slider");
     // OpenType (CFF) outlines, which the runtime cannot read: the built-in face, with a warning, instead of a failed render
     let d = super::decompile(&text_description(), &Assembly::parse(&one_text(*b"OTTO")).unwrap(), 64);
-    assert!(d.text.contains("node 1 text y_up=1 fn.text=") && !d.text.contains("resource font_"), "{}", d.text);
+    assert!(d.text.contains("node 1 text baseline=1 fn.text=") && !d.text.contains("resource font_"), "{}", d.text);
     assert!(d.warnings.iter().any(|w| w.contains("CFF")), "{:?}", d.warnings);
+}
+
+#[test]
+fn a_font_s_line_is_its_ascender_to_its_descender() {
+    // two tables, 2048 units an em: `head` keeps them 18 bytes in, `hhea` its ascender and descender 4 and 6 bytes in
+    let (head, hhea) = (12 + 2 * 16, 12 + 2 * 16 + 20);
+    let mut ttf = vec![0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+    for (tag, at) in [(b"head", head), (b"hhea", hhea)] {
+        ttf.extend(tag);
+        ttf.extend([0; 4]);
+        ttf.extend((at as u32).to_be_bytes());
+        ttf.extend(20u32.to_be_bytes());
+    }
+    ttf.resize(hhea + 8, 0);
+    ttf[head + 18..head + 20].copy_from_slice(&2048u16.to_be_bytes());
+    ttf[hhea + 4..hhea + 6].copy_from_slice(&1972i16.to_be_bytes());
+    ttf[hhea + 6..hhea + 8].copy_from_slice(&(-588i16).to_be_bytes());
+    assert_eq!(super::line_ems(&ttf), Some(1.25));
+    // cut short, or without units: not known
+    for end in 0..ttf.len() {
+        assert_eq!(super::line_ems(&ttf[..end]), None, "{end}");
+    }
+    ttf[head + 18..head + 20].fill(0);
+    assert_eq!(super::line_ems(&ttf), None);
 }
 
 #[test]

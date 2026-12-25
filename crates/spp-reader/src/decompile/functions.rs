@@ -265,6 +265,11 @@ impl Functions {
     /// The name of a function computing `e`, created on first use. `lane` picks one component of a vector
     /// result (for parameters stored per channel).
     pub fn function(&mut self, e: &Expr, desc: &Description, lane: Option<usize>) -> String {
+        self.scaled_function(e, desc, lane, 1.0)
+    }
+
+    /// [`Functions::function`] with its float result multiplied by `scale`.
+    pub fn scaled_function(&mut self, e: &Expr, desc: &Description, lane: Option<usize>, scale: f32) -> String {
         let lanewise = super::scalar::scalarize(e);
         let e = lanewise.as_ref().unwrap_or(e);
         let mut body = String::new();
@@ -300,6 +305,11 @@ impl Functions {
         if let Some(k) = lane {
             let h = next();
             let _ = writeln!(body, "node {h} f_swizzle a=@{out} mask=\"{}\"", LANES.get(k).copied().unwrap_or("x"));
+            out = h;
+        }
+        if scale != 1.0 {
+            let (factor, h) = (next(), next());
+            let _ = writeln!(body, "node {factor} f_float v={scale}\nnode {h} f_mul a=@{out} b=@{factor}");
             out = h;
         }
         for f in first.into_iter().rev() {

@@ -117,3 +117,18 @@ fn text_y_counts_up_with_y_up() {
     let (down, up) = (row(""), row(" y_up=1"));
     assert!(down > 20.0 && up < 12.0, "rows {down} {up}");
 }
+
+#[test]
+fn text_stands_on_its_position_with_baseline() {
+    // the last lit row of a text without descenders, whatever its size: y=0.25 of 64 rows below the middle
+    for size in ["0.2", "0.4"] {
+        let g = Graph::parse(&format!("size 64\nnode 1 text text=\"HI\" size={size} y=0.25 baseline=1\noutput o 1\n")).unwrap();
+        let out = g.evaluate(Some(64)).unwrap();
+        let last = out["o"].px.iter().enumerate().filter(|(_, p)| p[0] > 0.5).map(|(i, _)| i / 64).max();
+        assert_eq!(last, Some(47), "size {size}");
+        // centred by its ink: as many dark columns left as right
+        let lit = |x: usize| (0..64).any(|y| out["o"].px[y * 64 + x][0] > 0.5);
+        let (left, right) = ((0..64).position(lit), (0..64).rev().position(lit));
+        assert!(left.is_some_and(|l| right.is_some_and(|r| l.abs_diff(r) <= 1)), "size {size}: {left:?} {right:?}");
+    }
+}
