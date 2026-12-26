@@ -13,7 +13,12 @@ fn enum8(w: &mut DocWriter, name: &str, tag: u8, value: u64) {
 
 /// A document with one material: name, uid, resolution, one baked map, one channel and two layers.
 fn document() -> Vec<u8> {
-    let mut w = DocWriter::new(78);
+    document_with(78, 0x15, 2)
+}
+
+/// [`document`] in format `version`, its channel stored as `channel` with tag `tag`.
+fn document_with(version: u32, tag: u8, channel: u64) -> Vec<u8> {
+    let mut w = DocWriter::new(version);
     w.object(0x12, "DataDocument", 1);
     w.field("materials").list(0x13, 1);
     w.object(0x12, "DataMaterial", 6);
@@ -33,7 +38,7 @@ fn document() -> Vec<u8> {
     w.field("channels").list(0x13, 1);
     w.object(0x12, "DataChannel", 2);
     enum8(&mut w, "format", 0x09, 5);
-    enum8(&mut w, "type", 0x15, 2);
+    enum8(&mut w, "type", tag, channel);
     w.close().close();
     w.field("stack").object(0x14, "DataStackLayers", 1);
     w.field("items").list(0x13, 2);
@@ -57,6 +62,15 @@ fn reads_material_records() {
     assert_eq!((m.baked[0].url.as_str(), m.baked[0].usage), ("/AO?version=ab", Some(1)));
     assert_eq!((m.baked[1].url.as_str(), m.baked[1].usage), ("/N?version=cd", None));
     assert_eq!((m.layer_count, m.action_count), (2, 1));
+}
+
+/// Format 50 stores the channel's bit as an enum, not its index in the mask: roughness (bit 7) isn't channel 128.
+#[test]
+fn an_enum_channel_of_an_older_format_is_the_bit() {
+    for bit in [1, 1 << 7, 1 << 22] {
+        let records = DocumentMaterials::scan(&document_with(50, 0x09, bit)).unwrap();
+        assert_eq!(records[0].channels, [ChannelRecord { type_bit: bit, format: 5, user_name: String::new() }]);
+    }
 }
 
 #[test]

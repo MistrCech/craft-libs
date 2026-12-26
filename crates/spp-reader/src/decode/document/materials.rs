@@ -55,8 +55,8 @@ pub struct DocumentMaterials;
 
 impl DocumentMaterials {
     pub fn scan(data: &[u8]) -> Result<Vec<MaterialRecord>, DecodeError> {
-        DocumentHeader::parse(data)?;
-        let mut scan = MaterialScan::default();
+        let format_version = DocumentHeader::parse(data)?.format_version;
+        let mut scan = MaterialScan { format_version, ..MaterialScan::default() };
         walk(data, &mut scan)?;
         Ok(scan.done)
     }
@@ -64,6 +64,7 @@ impl DocumentMaterials {
 
 #[derive(Default)]
 struct MaterialScan {
+    format_version: u32,
     context: Context,
     /// Context depth of the open material, and the record being filled.
     open: Option<(usize, MaterialRecord)>,
@@ -97,10 +98,11 @@ impl MaterialScan {
     }
 
     fn channel_field(&mut self, field: &str, value: Scalar) {
+        let format_version = self.format_version;
         let Some(m) = self.material() else { return };
         let Some(c) = m.channels.last_mut() else { return };
         match (field, value) {
-            ("type", v) => c.type_bit = v.channel_bit().unwrap_or(0),
+            ("type", v) => c.type_bit = v.channel_bit_in(format_version).unwrap_or(0),
             ("format", v) => c.format = v.as_u64().unwrap_or(0),
             ("userName", Scalar::String(s)) => c.user_name = s,
             _ => {}
