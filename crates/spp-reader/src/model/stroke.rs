@@ -69,4 +69,6 @@ pub struct ProjectStroke {
     pub random_seed: u32,
     /// `lazyDistance`: the lazy mouse's string (0 = off; 0.08 most common otherwise).
     pub lazy_distance: f32,
+    /// `cloneTranslation`: where the clone tool reads, from the brush, in the units of the points (0, 0 for other tools).
+    pub clone_translation: [f32; 2],
 }

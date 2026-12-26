@@ -15,7 +15,7 @@ use super::raw_entry::RawEntry;
 pub enum ProjectEffect {
     /// `DataActionFill`: fill or generator (sources per channel, projection).
     Fill(FillEffect),
-    /// `DataActionPaint`, `…PaintProj`, `…Eraser`, `…Smudge`: brush strokes.
+    /// `DataActionPaint`, `…PaintProj`, `…Eraser`, `…Smudge`, `…Clone`: brush strokes.
     Paint(PaintEffect),
     /// `DataActionGroup`: a nested effect stack. A paint layer's strokes live in one (blend mode
     /// passthrough), so do the strokes of a painted mask.
