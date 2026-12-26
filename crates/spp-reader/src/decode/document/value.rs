@@ -46,6 +46,10 @@ fn bit_of_wide(mask: u128) -> u64 {
     cleared | index_only << INDEX_ONLY_NARROW | users << USER_NARROW
 }
 
+/// From this format on a channel stored as an enum is its index in the mask; before it (seen: 50, 55), the bit itself.
+/// Formats 79 to 91 weren't seen.
+const ENUM_CHANNEL_IS_INDEX: u32 = 92;
+
 impl Scalar {
     /// Decodes a payload as delivered by [`super::Visitor::scalar`]; `None` if the size does not fit the tag (a fixed-size
     /// value needs exactly its width).
@@ -85,6 +89,14 @@ impl Scalar {
         match self {
             Scalar::Enum(index) => Some(bit_of_wide(u128::from(1u8).checked_shl(u32::try_from(*index).ok()?)?)).filter(|b| *b != 0),
             other => other.as_u64(),
+        }
+    }
+
+    /// [`Scalar::channel_bit`] in a document of format `format_version`: older formats store the bit itself as an enum too.
+    pub fn channel_bit_in(&self, format_version: u32) -> Option<u64> {
+        match self {
+            Scalar::Enum(bit) if format_version < ENUM_CHANNEL_IS_INDEX => Some(*bit),
+            other => other.channel_bit(),
         }
     }
 

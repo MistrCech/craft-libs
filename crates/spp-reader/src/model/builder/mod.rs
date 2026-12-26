@@ -16,7 +16,6 @@ use super::fields::{self, SettingKind, UnhandledSetting};
 use super::raw::{RawObject, RawTree};
 use super::raw_entry::RawEntry;
 use super::report::ModelReport;
-use crate::decode::document::Scalar;
 use std::collections::HashSet;
 
 /// Deepest nesting of folders, effect groups and procedural inputs the builder follows; real files stay
@@ -45,17 +44,10 @@ fn address(object: &RawObject) -> usize {
     std::ptr::from_ref(object) as usize
 }
 
-/// From this format on a channel stored as an enum is its index in the mask; before it (seen: 55), the bit itself.
-/// Formats 79 to 91 weren't seen.
-const ENUM_CHANNEL_IS_INDEX: u32 = 92;
-
 impl ModelBuilder {
     /// The channel bit stored in field `name`.
     fn channel_bit(&self, object: &RawObject, name: &str) -> Option<u64> {
-        match object.scalar(name)? {
-            Scalar::Enum(bit) if self.format_version < ENUM_CHANNEL_IS_INDEX => Some(*bit),
-            other => other.channel_bit(),
-        }
+        object.scalar(name)?.channel_bit_in(self.format_version)
     }
 
     fn new(tree: &RawTree) -> ModelBuilder {
