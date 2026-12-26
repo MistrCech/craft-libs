@@ -3,7 +3,7 @@
 //! Header fields (Verified, version 6.2–9.0): `width`/`height` (uint), `pitch` (qlonglong, bytes per row),
 //! `format` (string; an int in rare `v1` headers), `colorSpace`, `alphaFormat` (int), `flags` (uint),
 //! `compression` (`lz4` or `raw`), `dataSizeRaw` (qulonglong), `dataSizeLZ4` (qulonglong, absent when raw),
-//! `ICCdataSize` (uint, only in newer files, always 0 so far), `version` (`v1`/`v2`). Version 12.2 also stores `jp2`,
+//! `ICCdataSize` (uint, only in newer files: the length of an ICC profile stored after the payload), `version` (`v1`/`v2`). Version 12.2 also stores `jp2`,
 //! with `tilesCount` (uint) instead of `dataSizeLZ4`, and the payload runs to the end of the record.
 //! The payload follows the header directly.
 
@@ -119,15 +119,15 @@ impl ImageHeader {
             PixelFormat::from_variant(format_value).ok_or_else(|| DecodeError::invalid(RECORD, format!("unreadable format {format_value:?}")))?;
         let compression = h.compression()?;
         let raw_size = h.raw_size("dataSizeRaw")?;
+        // An embedded ICC profile follows the payload (Measured on one format-78 project: an sRGB IEC61966-2.1
+        // profile of 3144 bytes after an LZ4 block, ending the record; Inferred for the other compressions).
+        // The profile is skipped: the pixels are read as they are, like those of every other image.
+        let icc = h.optional_size("ICCdataSize")?.unwrap_or(0);
         let payload_size = match compression {
             Compression::Lz4 => h.size("dataSizeLZ4")?,
             Compression::None => raw_size,
-            Compression::Jp2 => data.len().saturating_sub(h.len()),
+            Compression::Jp2 => data.len().saturating_sub(h.len()).saturating_sub(icc),
         };
-        if h.optional_size("ICCdataSize")?.unwrap_or(0) != 0 {
-            // Never seen in the corpus, so where the profile sits relative to the pixels is unknown.
-            return Err(DecodeError::invalid(RECORD, "embedded ICC profiles are not supported"));
-        }
         let header = ImageHeader { width, height, format, compression, raw_size, payload_size };
         header.check_layout(h.size("pitch")?)?;
         Ok((header, h.len()))
@@ -300,11 +300,20 @@ mod tests {
     }
 
     #[test]
+    fn an_icc_profile_after_the_pixels_is_skipped() {
+        for raw in [false, true] {
+            let icc = [("ICCdataSize", W::encode(|w| w.uint(10)))];
+            let (mut data, pixels) = record(raw, 4, &icc);
+            data.extend([0xa5; 10]);
+            let image = ImageResource::parse(&data).unwrap();
+            assert_eq!(image.decompress().unwrap(), pixels);
+        }
+    }
+
+    #[test]
     fn inconsistent_headers_are_rejected() {
         let no_icc = [("ICCdataSize", W::encode(|w| w.uint(0)))];
         assert!(ImageHeader::parse(&record(false, 4, &no_icc).0).is_ok());
-        let icc = [("ICCdataSize", W::encode(|w| w.uint(10)))];
-        assert!(ImageHeader::parse(&record(false, 4, &icc).0).is_err());
         assert!(ImageHeader::parse(&record(false, 6, &[]).0).is_err());
         assert!(ImageHeader::parse(&record(false, -1, &[]).0).is_err());
         assert!(ImageHeader::parse(&[0, 0, 0, 1]).is_err());
