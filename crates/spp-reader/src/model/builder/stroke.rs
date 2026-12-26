@@ -33,6 +33,7 @@ impl ModelBuilder {
             duplicate_matrix: mat4("duplicateMatrix"),
             random_seed: s.u64("randomSeed").map_or(0, |n| n as u32),
             lazy_distance: s.f32("lazyDistance").unwrap_or(0.0),
+            clone_translation: s.floats("cloneTranslation").and_then(|m| <[f32; 2]>::try_from(m).ok()).unwrap_or([0.0; 2]),
         }
     }
 

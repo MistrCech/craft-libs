@@ -1,5 +1,5 @@
-//! [`PaintEffect`]: brush work (`DataActionPaint` and its projection, eraser and smudge variants) with its
-//! strokes ([`ProjectStroke`]) and its 3D path strokes ([`StrokePath3d`]).
+//! [`PaintEffect`]: brush work (`DataActionPaint` and its projection, eraser, smudge and clone variants) with
+//! its strokes ([`ProjectStroke`]) and its 3D path strokes ([`StrokePath3d`]).
 
 use super::brush::ProjectBrush;
 use super::effect::EffectHeader;
@@ -18,6 +18,8 @@ pub enum PaintTool {
     Eraser,
     /// `DataActionSmudge`
     Smudge,
+    /// `DataActionClone`: paints what lies at an offset from the brush ([`ProjectStroke::clone_translation`]).
+    Clone,
 }
 
 impl PaintTool {
@@ -27,6 +29,7 @@ impl PaintTool {
             "DataActionPaintProj" => PaintTool::Projection,
             "DataActionEraser" => PaintTool::Eraser,
             "DataActionSmudge" => PaintTool::Smudge,
+            "DataActionClone" => PaintTool::Clone,
             _ => return None,
         })
     }
@@ -37,6 +40,7 @@ impl PaintTool {
             PaintTool::Projection => "projection",
             PaintTool::Eraser => "eraser",
             PaintTool::Smudge => "smudge",
+            PaintTool::Clone => "clone",
         }
     }
 }

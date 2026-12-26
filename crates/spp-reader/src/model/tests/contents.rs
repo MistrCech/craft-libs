@@ -123,6 +123,7 @@ fn strokes_are_read_with_points_pressure_and_camera() {
     let stroke = obj(
         "DataStroke",
         vec![
+            ("cloneTranslation", V::Floats(0x02, vec![0.25, -0.125])),
             ("duplicateCount", V::UInt(1)),
             ("duplicateMatrix", V::Floats(0x0e, vec![-1.0; 16])),
             ("points", V::Values(vec![key(0.25, 0.0), key(0.5, 0.1), key(0.75, 0.2)])),
@@ -155,7 +156,7 @@ fn strokes_are_read_with_points_pressure_and_camera() {
     assert_eq!((s.tilt_keys, s.complete, s.view), (0, true, StrokeView::Uv));
     assert_eq!(s.view_matrix.to_vec(), view);
     assert_eq!((s.projection_matrix[15], s.duplicate_matrix[0]), (2.0, -1.0));
-    assert_eq!((s.duplicate_count, s.random_seed), (1, 4_000_000_000));
+    assert_eq!((s.duplicate_count, s.random_seed, s.clone_translation), (1, 4_000_000_000, [0.25, -0.125]));
     let empty = &p.strokes[1];
     assert!(empty.points.is_empty() && empty.complete && empty.view == StrokeView::Mesh);
     assert_eq!(empty.view_matrix, [0.0; 16]);
