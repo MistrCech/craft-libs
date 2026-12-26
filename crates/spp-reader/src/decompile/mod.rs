@@ -354,7 +354,7 @@ fn operation(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
         Kind::Normal => normal(a, cx),
         Kind::Emboss => emboss(a, cx),
         Kind::GradientDynamic => gradient_dynamic(a, cx),
-        Kind::Vector => triangle_strips(a),
+        Kind::Vector => triangle_strips(a, cx),
         Kind::Curve => curve(a),
         Kind::FxMap => fx_map(a, cx),
         Kind::Text => text(a, cx),
@@ -757,8 +757,14 @@ fn gradient_dynamic(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
     l
 }
 
-/// Vector shapes: the node's triangle strips, as hex words.
-fn triangle_strips(a: &AtomicNode) -> String {
+/// White as a vector shape's fill.
+const WHITE_FILL: u32 = 0x00ff_ffff;
+
+/// Vector shapes: the node's triangle strips, as hex words. They are drawn white, the only fill seen.
+fn triangle_strips(a: &AtomicNode, cx: &mut NodeCx<'_>) -> String {
+    if let Some(fill) = a.fill.filter(|fill| *fill != WHITE_FILL) {
+        cx.warnings.push(format!("node {}: a vector shape filled with {fill:#08x} drawn white", a.index));
+    }
     let mut hex = String::new();
     for strip in &a.strips {
         for v in strip {

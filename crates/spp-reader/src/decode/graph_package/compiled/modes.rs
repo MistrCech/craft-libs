@@ -268,6 +268,7 @@ mod tests {
             keys: Vec::new(),
             curve: Vec::new(),
             strips: Vec::new(),
+            fill: None,
             value_words: 0,
         }
     }
