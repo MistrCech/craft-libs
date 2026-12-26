@@ -27,6 +27,8 @@ const OP_CHANNEL_SHUFFLE: u8 = 0x07;
 const OP_FXMAP_GRAY: u8 = 0x08;
 const OP_FXMAP_COLOR: u8 = 0x09;
 const OP_VECTOR: u8 = 0x0a;
+/// The same shape in colour (measured on one graph: a fur brush draws its one hair, a white triangle, with it).
+const OP_VECTOR_COLOR: u8 = 0x0b;
 const OP_INPUT_GRAY: u8 = 0x20;
 const OP_INPUT_COLOR: u8 = 0x21;
 const OP_TEXT: u8 = 0x22;
@@ -81,6 +83,8 @@ const PIXEL_PROCESSOR_INPUT_MASK: u32 = 0xffff;
 /// Format data: the low 3 bits of a vector shape's block head are its type (1: a triangle strip); the rest the count.
 const VECTOR_TYPE_MASK: u32 = 7;
 const VECTOR_TRIANGLE_STRIP: u32 = 1;
+/// The shape's first word: this type, and the fill as 24 bits of RGB above it.
+const VECTOR_FILL: u32 = 3;
 
 // Format data: key layouts. u16 positions and values cover 0..1 in 65535 steps, RGBA8 colours in 255.
 const U16_FULL: f32 = 65535.0;
@@ -259,6 +263,8 @@ pub struct AtomicNode {
     pub curve: Vec<CurveKey>,
     /// Vector shape: triangle strips of vertices, each a u16 x in the low half and a u16 y in the high half.
     pub strips: Vec<Vec<u32>>,
+    /// Vector shape: its fill, 24 bits of RGB, when the shape states one (every one seen so far is white).
+    pub fill: Option<u32>,
     /// A pixel processor that makes no image: its function runs once and leaves this many words in the graph's value
     /// memory (with the `store` instruction), where expressions read them with `inputat` (0 for every other node).
     pub value_words: u32,
@@ -338,6 +344,7 @@ pub fn decode(rec: &NodeRecord, s: &Section<'_>) -> Result<AtomicNode, DecodeErr
         keys: Vec::new(),
         curve: Vec::new(),
         strips: Vec::new(),
+        fill: None,
         value_words: 0,
     };
     match rec.opcode {
@@ -349,7 +356,7 @@ pub fn decode(rec: &NodeRecord, s: &Section<'_>) -> Result<AtomicNode, DecodeErr
         OP_DISTANCE_GRAY | OP_DISTANCE_COLOR => decode_distance(&mut f, &mut node)?,
         OP_NORMAL => decode_normal(&mut f, &mut node)?,
         OP_CURVE | OP_CURVE_COLOR => decode_curve(&mut f, &mut node)?,
-        OP_VECTOR => decode_vector(&mut f, &mut node)?,
+        OP_VECTOR | OP_VECTOR_COLOR => decode_vector(&mut f, &mut node)?,
         OP_TEXT => decode_text(&mut f, &mut node)?,
         OP_INPUT_GRAY | OP_INPUT_COLOR => {
             node.kind = Kind::Input;
@@ -653,13 +660,16 @@ fn code_value(f: &mut Fields<'_, '_>, code: u32, words: u8) -> Result<Value, Dec
     })
 }
 
-/// Vector shape: a pointer to the shape, seed, size. The shape is a marker word and blocks of a u32 (bits 3 up the vertex
-/// count, the low bits a type) and u16 x, y pairs (0..65535 across the image), each block ending in a zero word.
+/// Vector shape: a pointer to the shape, seed, size. The shape is its fill (bits 3 up, the low bits type 3) and blocks of
+/// a u32 (bits 3 up the vertex count, the low bits a type) and u16 x, y pairs (0..65535 across the image), each block
+/// ending in a zero word.
 /// Type 1 is a triangle strip; type 2 isn't understood and leaves no visible trace.
 fn decode_vector(f: &mut Fields<'_, '_>, node: &mut AtomicNode) -> Result<(), DecodeError> {
     node.kind = Kind::Vector;
+    node.color = f.rec.opcode == OP_VECTOR_COLOR;
     let shape = f.word()?;
     frame(f, node)?;
+    node.fill = f.s.u32(shape).ok().filter(|w| w & VECTOR_TYPE_MASK == VECTOR_FILL).map(|w| w >> 3);
     let mut at = shape.saturating_add(4);
     let end = node.size.as_ref().map_or(f.rec.end, |s| s.offset);
     let end = if end > shape { end } else { f.rec.end };

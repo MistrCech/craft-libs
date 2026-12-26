@@ -246,6 +246,20 @@ mod operations {
     }
 
     #[test]
+    fn a_vector_shape_reads_its_fill_and_strips_in_grey_and_in_colour() {
+        // a white fill, one strip of three corners, the end, then what follows the shape (no expression)
+        let s = section_of(&[0x07ff_fffb, 3 << 3 | 1, 0xffff_8000, 0x0000_7000, 0x0000_9000, 0, 0]);
+        let s = Section::new(&s, 0);
+        for (op, color) in [(0x0a, false), (0x0b, true)] {
+            let mut r = record(op, 0x18, &[0]);
+            r.end = 28;
+            let n = decode(&r, &s).unwrap();
+            assert_eq!((n.kind, n.color, n.fill), (Kind::Vector, color, Some(0x00ff_ffff)), "operation {op:#04x}");
+            assert_eq!(n.strips, vec![vec![0xffff_8000, 0x0000_7000, 0x0000_9000]], "operation {op:#04x}");
+        }
+    }
+
+    #[test]
     fn normal_codes_intensity_and_y_direction_separately() {
         let s = section_of(&[]);
         let s = Section::new(&s, 0);
