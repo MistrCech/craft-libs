@@ -38,6 +38,14 @@ compression level; `encoded_bytes_stay_the_same` pins the output.
 
 The `dev-tools` feature builds the examples in `examples/`, which read local project files.
 
+## Provenance
+
+The published-format layers (HDF5, Qt `QDataStream`, JPEG, JPEG 2000, 7z/LZMA,
+LZ4) implement published specifications. The `.spp`-specific decoding is a
+ported open-source implementation with in-code observation notes, not a
+clean-room derivation; `clean-room/README.md` records what evidence exists,
+what does not, and the permitted sample whose decode result is pinned.
+
 ## Credits
 
 The original reader and compiled graph decompiler are by xilefenko. See `NOTICE` and the repository's `ATTRIBUTION.md`.
