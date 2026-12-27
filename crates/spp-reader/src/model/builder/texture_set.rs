@@ -40,6 +40,7 @@ impl ModelBuilder {
             mesh_maps: mesh_maps(material),
             uses_uv_tiles: material.bool("useUVTiles").unwrap_or(false),
             uv_tiles: material.objects("uvTiles").map(|t| self.uv_tile(t)).collect(),
+            padding_mode: material.u64("paddingMode"),
             unhandled: Vec::new(),
         }
     }

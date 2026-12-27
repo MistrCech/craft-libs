@@ -382,7 +382,7 @@ pub(super) static TABLE: &[Entry] = &[
     ("DataMaterial", "description", Ignored("free text")),
     ("DataMaterial", "height2NormalMethod", Unhandled { default: "e1", what: "how the height channel is turned into normals" }),
     ("DataMaterial", "normalMapBitmap", Read),
-    ("DataMaterial", "paddingMode", Unhandled { default: "e1", what: "how texels outside the UV islands are filled (dilation)" }),
+    ("DataMaterial", "paddingMode", Read),
     ("DataMaterial", "resolutionLog2", Read),
     ("DataMaterial", "sceneMaterialName", Read),
     ("DataMaterial", "sceneMaterialUID", Read),

@@ -28,6 +28,9 @@ pub struct ProjectTextureSet {
     pub uses_uv_tiles: bool,
     /// `uvTiles`: the tiles the set paints, with their own settings.
     pub uv_tiles: Vec<UvTile>,
+    /// `paddingMode`: what the texels outside the UV islands hold. 1 (the default):
+    /// a texel past a seam continues the surface on the seam's other side (Measured on the stored channels).
+    pub padding_mode: Option<u64>,
     /// Fields of the set's own objects (`DataMaterial`, its stack and channel declarations) and of the document
     /// (they apply to every set) that the reader does not handle ([`super::fields`]), with their values.
     pub unhandled: Vec<UnhandledSetting>,
