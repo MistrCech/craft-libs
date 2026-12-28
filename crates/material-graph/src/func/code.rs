@@ -74,17 +74,6 @@ pub struct Code {
     pub arg_names: Vec<String>,
     /// where each of `Prog::inputs` is bound
     pub input_args: Vec<u32>,
-    /// what a run computes at each pixel, when [`super::flat`] can run it straight
-    pub flat: Option<FlatShape>,
-}
-
-/// The part of a function that changes from pixel to pixel, for a function that can run it straight: no variables, loops,
-/// random numbers or calls (but in the first part of a sequence that is the same at every pixel), branches only in a
-/// function without any of those, and operations [`super::flat`] does. `order` holds those nodes in order (operands
-/// first), `uniforms` the nodes they read that hold for a whole binding.
-pub struct FlatShape {
-    pub order: Vec<u32>,
-    pub uniforms: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -163,7 +152,6 @@ pub fn build(p: &Prog) -> Code {
         var_names: Vec::new(),
         arg_names: Vec::new(),
         input_args: Vec::new(),
-        flat: None,
     };
     let mut var_ids: HashMap<&str, u32> = HashMap::new();
     let mut arg_ids: HashMap<&str, u32> = HashMap::new();
@@ -265,7 +253,6 @@ pub fn build(p: &Prog) -> Code {
         }
         c.insts.push(inst);
     }
-    c.flat = flat_shape(&c);
     c
 }
 
@@ -276,124 +263,6 @@ fn floor_of(class: Class) -> u32 {
         Class::Env => FLOOR_ENV,
         Class::Run => FLOOR_RUN,
         Class::Impure | Class::Vars => FLOOR_PASS,
-    }
-}
-
-/// What [`FlatShape`] says of `c`, if it can run straight.
-///
-/// A sequence whose first part is the same at every pixel ([`same_everywhere`]) counts as its second part: what the first
-/// part does (variables, random numbers) only operations that don't run straight could see, and the runs a frame makes
-/// before it runs straight show that it succeeds, which it then does at every pixel.
-fn flat_shape(c: &Code) -> Option<FlatShape> {
-    let through: Vec<Option<u32>> = c
-        .insts
-        .iter()
-        .map(|inst| {
-            let [a, b, ..] = inst.ins;
-            (inst.op == Op::Seq && b != NONE && same_everywhere(c, a)).then_some(b)
-        })
-        .collect();
-    // the floors with each such sequence its second part's (operands come first; one that doesn't is taken as it is, and
-    // the walk below turns it down)
-    let at = |floor: &[u32], j: u32| floor.get(j as usize).or_else(|| c.floor.get(j as usize)).copied();
-    let mut floor: Vec<u32> = Vec::with_capacity(c.insts.len());
-    for (inst, part) in c.insts.iter().zip(&through) {
-        let f = match part {
-            Some(b) => at(&floor, *b)?,
-            None => inst.ins.iter().filter(|j| **j != NONE).try_fold(floor_of(own_class(inst.op)), |f, j| Some(f.max(at(&floor, *j)?)))?,
-        };
-        floor.push(f);
-    }
-    if *floor.get(c.out as usize)? != FLOOR_RUN {
-        return None;
-    }
-    // a branch runs both ways straight, so working out the way not taken must change nothing and read nothing that changes
-    let pure = c.insts.iter().all(|inst| own_class(inst.op) <= Class::Run);
-    let mut seen = vec![false; c.insts.len()];
-    let (mut order, mut uniforms, mut todo) = (Vec::new(), Vec::new(), vec![c.out]);
-    while let Some(i) = todo.pop() {
-        let mark = seen.get_mut(i as usize)?;
-        if *mark {
-            continue;
-        }
-        *mark = true;
-        match *floor.get(i as usize)? {
-            FLOOR_CONST | FLOOR_ENV => {
-                uniforms.push(i);
-                continue;
-            }
-            FLOOR_RUN => {}
-            _ => return None,
-        }
-        let inst = c.insts.get(i as usize)?;
-        let ins = match *through.get(i as usize)? {
-            Some(b) => [b, NONE, NONE, NONE],
-            None if flat_op(c, inst) && (pure || inst.op != Op::If) => inst.ins,
-            None => return None,
-        };
-        order.push(i);
-        for j in ins.into_iter().filter(|j| *j != NONE) {
-            // straight means operands first
-            if j >= i {
-                return None;
-            }
-            todo.push(j);
-        }
-    }
-    order.sort_unstable();
-    uniforms.sort_unstable();
-    Some(FlatShape { order, uniforms })
-}
-
-/// Whether node `a` and everything it reads give the same at every pixel of a binding: no position among them, nor a call
-/// (whose result may depend on it). Variables and random numbers start alike in every run.
-fn same_everywhere(c: &Code, a: u32) -> bool {
-    let mut seen = vec![false; c.insts.len()];
-    let mut todo = vec![a];
-    while let Some(i) = todo.pop() {
-        let (Some(mark), Some(inst)) = (seen.get_mut(i as usize), c.insts.get(i as usize)) else { return false };
-        if *mark {
-            continue;
-        }
-        *mark = true;
-        if matches!(inst.op, Op::Pos | Op::Call) {
-            return false;
-        }
-        todo.extend(inst.ins.into_iter().filter(|j| *j != NONE));
-    }
-    true
-}
-
-/// Whether [`super::flat`] does what `inst` does at each pixel.
-fn flat_op(c: &Code, inst: &Inst) -> bool {
-    use super::{B, U};
-    match inst.op {
-        Op::Bin(b) => {
-            matches!(
-                b,
-                B::Add
-                    | B::Sub
-                    | B::Mul
-                    | B::Div
-                    | B::DivLarge
-                    | B::Mod
-                    | B::Pow
-                    | B::Min
-                    | B::Max
-                    | B::Atan2
-                    | B::Atan2Approx
-                    | B::Step
-                    | B::Lt
-                    | B::Le
-                    | B::Gt
-                    | B::Ge
-            )
-        }
-        Op::Un(u) => !matches!(u, U::Not | U::Length | U::Normalize),
-        Op::Swizzle => c.swizzles.get(inst.x as usize).is_some_and(Option::is_some),
-        Op::Vec(_, int) => !int,
-        Op::Clamp | Op::Lerp | Op::Smooth | Op::SampleGray | Op::SampleColor | Op::Pos | Op::If => true,
-        _ => false,
     }
 }
 

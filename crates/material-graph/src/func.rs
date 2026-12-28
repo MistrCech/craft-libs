@@ -19,6 +19,7 @@ mod differential;
 mod flat;
 #[cfg(test)]
 mod reference;
+mod trace;
 mod vm;
 mod wgsl;
 
@@ -418,7 +419,7 @@ enum Op {
     Call,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum U {
     Neg,
     Abs,
@@ -450,7 +451,7 @@ enum U {
     Normalize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum B {
     Add,
     Sub,

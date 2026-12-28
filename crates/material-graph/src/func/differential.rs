@@ -48,6 +48,8 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
             3 => [0, 1, 2, 3, 3, 4, 5, 12, 19, 20, 21, 22, 23, 24, 29, 30, 30, 31, 32, 33, 33, 34, 8, 35, 35][r.below(25)],
             // what runs straight with branches: float operations, orderings and branches, sequences of those
             4 => [0, 1, 2, 3, 3, 4, 5, 12, 19, 20, 21, 22, 23, 24, 29, 30, 31, 32, 33, 34, 8, 9, 36, 36, 36, 36, 36][r.below(27)],
+            // what runs straight with variables: single numbers mostly, so that few functions fail
+            5 => [6, 6, 7, 7, 7, 8, 8, 8, 0, 1, 2, 12, 37, 38, 39, 40, 41, 36, 36, 36, 36, 42, 42, 43][r.below(24)],
             _ => r.below(30),
         };
         let line = match kinds {
@@ -129,14 +131,38 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
                 lines.push(format!("node {} f_neg a=@{z}", k + 3));
                 if r.chance(50) { format!("f_if cond=@{} a=@{z} b=@{}", k + 2, k + 3) } else { format!("f_if cond=@{} a=@{} b=@{z}", k + 2, k + 3) }
             }
+            37 => {
+                lines.push(format!("node {} f_pos", 30000 + 4 * at));
+                format!("f_swizzle a=@{} mask=\"{}\"", 30000 + 4 * at, ["x", "y"][r.below(2)])
+            }
+            38 => format!("f_random seed={} b=@{x} s=@{y} lcg={} k={}", r.below(3), [1, 1, 1, 2, 3, 5, 10, 12][r.below(8)], r.below(3)),
+            39 => format!("f_random seed={} a=@{y} b=@{x}", r.below(3)),
+            40 => format!("{} a=@{x}", ["f_to_int", "f_to_float", "f_to_float", "f_neg", "f_abs", "f_floor", "f_sign"][r.below(7)]),
+            41 => format!("{} a=@{x} b=@{y}", ["f_mod", "f_div", "f_div_large", "f_min", "f_max", "f_pow", "f_step"][r.below(7)]),
+            42 => {
+                // a branch by any truth, whose ways are sequences that set a variable
+                let k = 40000 + 8 * at;
+                let op = ["f_lt", "f_le", "f_gt", "f_ge", "f_eq", "f_ne"][r.below(6)];
+                lines.push(format!("node {k} {op} a=@{x} b=@{y}"));
+                lines.push(format!("node {} f_set a=@{} name=\"{v}\"", k + 1, [x, y, z][r.below(3)]));
+                lines.push(format!("node {} f_sequence a=@{} b=@{z}", k + 2, k + 1));
+                let (yes, no) = [(k + 2, z), (z, k + 2), (k + 2, y), (k + 2, k + 1)][r.below(4)];
+                format!("f_if cond=@{k} a=@{yes} b=@{no}")
+            }
+            43 => {
+                // the same number read by a type and through a vector
+                let k = 50000 + 4 * at;
+                lines.push(format!("node {k} f_vec3 x=@{x} y=@{y}"));
+                format!("f_swizzle a=@{k} mask=\"{}\"", ["x", "y", "z"][r.below(3)])
+            }
             _ => format!("f_vec3 x=@{x} z=@{y}"),
         };
         lines.push(format!("node {at} {line}"));
         at += 1;
     }
-    // reach a good part of what was made, in sequence (which doesn't run straight)
+    // reach a good part of what was made, in sequence
     let mut last = at - 1;
-    for _ in 0..if style >= 3 { 0 } else { r.below(6) } {
+    for _ in 0..if matches!(style, 3 | 4) { 0 } else { r.below(6) } {
         let x = 2 + r.below(at as usize - 2) as u32;
         lines.push(format!("node {at} f_sequence a=@{x} b=@{last}"));
         last = at;
@@ -276,11 +302,9 @@ fn a_sequence_whose_first_part_reads_the_position_runs_at_every_pixel() {
     let g = Graph::parse_unchecked(&format!("meta kind \"function\"\n{src}")).unwrap();
     let p = Prog::compile(&g, &lib).unwrap();
     assert!(p.run(&FnEnv::new([16.0, 16.0]), [0.25, 0.5]).is_err() && p.run(&FnEnv::new([16.0, 16.0]), [0.75, 0.5]) == Ok(Value::float(1.75)));
-    assert!(!through_a_sequence(src, &lib), "a first part that reads the position is read through");
-    check(src, &lib, &[], &BTreeMap::new());
+    assert_eq!(check(src, &lib, &[], &BTreeMap::new()).2, 0);
     // the same with a first part that is the same everywhere (and sets a number) does run straight
     let same = src.replace("node 5 f_lt a=@3 b=@4", "node 5 f_lt a=@8 b=@4");
-    assert!(through_a_sequence(&same, &lib), "a first part the same everywhere is not read through");
     assert!(check(&same, &lib, &[], &BTreeMap::new()).2 > 0);
     // a first part that calls a function reading the position: the same as reading it
     let callee = src.replace(
@@ -291,17 +315,27 @@ fn a_sequence_whose_first_part_reads_the_position_runs_at_every_pixel() {
     lib.insert("pick".to_string(), Graph::parse_unchecked(&format!("meta kind \"function\"\n{callee}")).unwrap());
     let src = "node 2 f_call fn=\"pick\"\nnode 3 f_pos\nnode 4 f_swizzle a=@3 mask=\"x\"\nnode 5 f_float v=1\nnode 6 f_add a=@4 b=@5\n\
                node 7 f_sequence a=@2 b=@6\nnode 1 f_out in=@7";
-    assert!(!through_a_sequence(src, &lib), "a first part that calls a function is read through");
-    check(src, &lib, &[], &BTreeMap::new());
+    assert_eq!(check(src, &lib, &[], &BTreeMap::new()).2, 0);
 }
 
-/// Whether the straight part of `src` reads a sequence through to its second part.
-fn through_a_sequence(src: &str, lib: &BTreeMap<String, Graph>) -> bool {
+/// Whether what `src` gives depends on a node of the kind `op` tells.
+fn reaches(src: &str, lib: &BTreeMap<String, Graph>, op: impl Fn(Op) -> bool) -> bool {
     let g = Graph::parse_unchecked(&format!("meta kind \"function\"\n{src}")).unwrap_or_else(|e| panic!("{e:?}"));
     let Ok(p) = Prog::compile(&g, lib) else { return false };
     let c = p.code();
-    let seq = |i: &u32| c.insts.get(*i as usize).is_some_and(|inst| inst.op == Op::Seq);
-    c.flat.as_ref().is_some_and(|f| f.order.iter().any(seq))
+    let (mut seen, mut todo) = (HashSet::new(), vec![c.out]);
+    while let Some(i) = todo.pop() {
+        let Some(inst) = c.insts.get(i as usize).filter(|_| seen.insert(i)) else { continue };
+        if op(inst.op) {
+            return true;
+        }
+        todo.extend(inst.ins);
+    }
+    false
+}
+
+fn through_a_sequence(src: &str, lib: &BTreeMap<String, Graph>) -> bool {
+    reaches(src, lib, |op| op == Op::Seq)
 }
 
 /// Functions made of float operations, and sequences whose first part may do anything else, which run straight: rows of
@@ -330,12 +364,39 @@ fn rows_of_straight_functions_match_one_by_one() {
     assert!(wide > rounds / 8 && through > rounds / 40, "ran {ran}, rows together {wide}, through a sequence {through}");
 }
 
-/// Whether the straight part of `src` holds a branch.
 fn through_a_branch(src: &str) -> bool {
-    let g = Graph::parse_unchecked(&format!("meta kind \"function\"\n{src}")).unwrap_or_else(|e| panic!("{e:?}"));
-    let Ok(p) = Prog::compile(&g, &BTreeMap::new()) else { return false };
-    let c = p.code();
-    c.flat.as_ref().is_some_and(|f| f.order.iter().any(|i| c.insts.get(*i as usize).is_some_and(|inst| inst.op == Op::If)))
+    reaches(src, &BTreeMap::new(), |op| op == Op::If)
+}
+
+/// Functions of everything whose order matters (variables set and read in and out of branches, both kinds of random
+/// numbers, integers, nodes shared by the ways of a branch and what follows it): those that run straight must give what
+/// the reference gives at each pixel, and most must run straight.
+#[test]
+fn rows_of_functions_with_variables_match_the_reference() {
+    let tex = Tex::from_fn(4, 4, |u, v| [u, v, u * v, 1.0]);
+    let images: Vec<(&str, &Tex)> = vec![("in", &tex)];
+    let mut ginputs = BTreeMap::new();
+    ginputs.insert("g1".to_string(), Value::float(3.0));
+    ginputs.insert("g0".to_string(), Value::vec(3, [1.0, 2.0, 3.0, 0.0]));
+    let mut r = Rng(0x6C62272E07BB0142);
+    let (mut ran, mut wide, mut set, mut drew) = (0, 0, 0, 0);
+    let rounds = std::env::var("TC_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+    for round in 0..rounds {
+        let n = 4 + r.below(if round % 10 == 0 { 80 } else { 25 });
+        let meta = if round % 2 == 1 { "meta float32 \"1\"\n" } else { "" };
+        let src = format!("{meta}{}", random_function(&mut r, n, 5, None));
+        let (_, k, d) = check(&src, &BTreeMap::new(), &images, &ginputs);
+        ran += k as usize;
+        if d > 0 && through_a_branch(&src) {
+            wide += 1;
+            set += usize::from(reaches(&src, &BTreeMap::new(), |op| op == Op::Set) && reaches(&src, &BTreeMap::new(), |op| op == Op::Get));
+            drew += usize::from(reaches(&src, &BTreeMap::new(), |op| op == Op::Random));
+        }
+    }
+    eprintln!(
+        "{rounds} functions with variables: {ran} ran, {wide} with a branch ran rows together, {set} of them with variables, {drew} with random numbers"
+    );
+    assert!(wide > rounds / 4 && set > rounds / 8 && drew > rounds / 8, "with a branch {wide}, variables {set}, random numbers {drew}");
 }
 
 /// Functions of float operations, orderings and branches, which run straight both ways: rows of their pixels must give
@@ -385,7 +446,7 @@ fn a_branch_by_the_pixel_runs_straight() {
 }
 
 /// A branch whose condition holds for the whole binding runs straight only the way it takes: as many operations as the
-/// same function reading that way, and one that reads it; a binding that takes the other way gives that way.
+/// same function reading that way; a binding that takes the other way gives that way.
 #[test]
 fn a_branch_by_the_binding_runs_only_the_way_taken() {
     let tex = Tex::from_fn(4, 4, |u, v| [u, v, u * v, 1.0]);
@@ -414,7 +475,7 @@ fn a_branch_by_the_binding_runs_only_the_way_taken() {
     for (g1, way) in [(1.0, 9), (3.0, 11)] {
         let ginputs: BTreeMap<String, Value> = [("g1".to_string(), Value::float(g1))].into_iter().collect();
         let alone = src(&format!("node 12 f_pin a=@{way}"));
-        assert_eq!(ops(&branch, &ginputs), ops(&alone, &ginputs) + 1, "g1 {g1}");
+        assert_eq!(ops(&branch, &ginputs), ops(&alone, &ginputs), "g1 {g1}");
         assert!(check(&branch, &BTreeMap::new(), &images, &ginputs).2 > 0, "g1 {g1}");
     }
 }
@@ -434,20 +495,24 @@ fn ways_of_another_size_or_kind_run_by_the_interpreter() {
     }
 }
 
-/// A branch in a function that sets a variable doesn't run straight (working out the way not taken would set it), though
-/// the same function without the branch does.
+/// A variable set in one way of a branch by the pixel and read after it, a node that ran in one way only and is read
+/// after it (setting the variable at the other pixels then), and the generator moved on in one way only: all run straight,
+/// and each pixel gets what its own way leaves.
 #[test]
-fn a_branch_beside_a_variable_runs_by_the_interpreter() {
-    let src = |last: &str| {
-        format!(
-            "node 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\nnode 5 f_lt a=@3 b=@4\nnode 6 f_float v=1\n\
-             node 7 f_set a=@6 name=\"v\"\nnode 8 f_sequence a=@7 b=@3\n{last}\nnode 1 f_out in=@9"
-        )
-    };
-    let (branch, add) = (src("node 9 f_if cond=@5 a=@8 b=@4"), src("node 9 f_add a=@8 b=@4"));
-    assert!(!through_a_branch(&branch) && through_a_sequence(&add, &BTreeMap::new()));
-    assert_eq!(check(&branch, &BTreeMap::new(), &[], &BTreeMap::new()).2, 0);
-    assert!(check(&add, &BTreeMap::new(), &[], &BTreeMap::new()).2 > 0);
+fn what_one_way_of_a_branch_leaves_is_kept_by_the_pixel() {
+    let head = "node 2 f_pos\nnode 3 f_swizzle a=@2 mask=\"x\"\nnode 4 f_float v=0.5\nnode 5 f_lt a=@3 b=@4\nnode 6 f_float v=3";
+    let variable = "node 7 f_set a=@6 name=\"v\"\nnode 8 f_if cond=@5 a=@7 b=@4\nnode 9 f_get name=\"v\"\nnode 10 f_add a=@8 b=@9";
+    let node = "node 7 f_get name=\"v\"\nnode 8 f_add a=@7 b=@6\nnode 9 f_set a=@8 name=\"v\"\nnode 11 f_if cond=@5 a=@9 b=@4\n\
+                node 12 f_set a=@4 name=\"v\"\nnode 13 f_sequence a=@11 b=@12\nnode 14 f_sequence a=@13 b=@9\nnode 15 f_get name=\"v\"\n\
+                node 10 f_add a=@14 b=@15";
+    let drawn = "node 7 f_random b=@6 s=@4 lcg=1\nnode 8 f_if cond=@5 a=@7 b=@4\nnode 9 f_random b=@6 s=@6 lcg=1\nnode 10 f_add a=@8 b=@9";
+    for body in [variable, node, drawn] {
+        for meta in ["", "meta float32 \"1\"\n"] {
+            let src = format!("{meta}{head}\n{body}\nnode 1 f_out in=@10");
+            let (_, ran, wide) = check(&src, &BTreeMap::new(), &[], &BTreeMap::new());
+            assert!(ran && wide > 0, "ran {ran}, rows together {wide}\n{src}");
+        }
+    }
 }
 
 /// Differences and quotients of single numbers both ways round, which random functions seldom run in rows: rows of

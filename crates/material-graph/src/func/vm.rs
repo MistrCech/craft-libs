@@ -87,6 +87,14 @@ pub(super) struct Counts {
 }
 
 impl Frame {
+    /// The bound environment's image an image read (`x` in the code's table) finds.
+    pub(super) fn image_of(&self, info: &super::code::SampleInfo, x: u32, env: &FnEnv) -> Option<usize> {
+        match &self.images {
+            Some(bound) => entry(bound, x).flatten().filter(|i| *i < env.images.len()),
+            None => env.images.iter().position(|(name, _)| *name == info.slot),
+        }
+    }
+
     /// How many operations the frame's straight run has, once it has one.
     #[cfg(test)]
     pub(super) fn straight_ops(&self) -> Option<usize> {
@@ -201,8 +209,10 @@ impl Prog {
     /// not computed again.
     pub fn run_bound(&self, env: &FnEnv, pos: [f64; 2], fr: &mut Frame) -> Result<Value, String> {
         fr.new_run(pos);
-        if let FlatState::Ready(flat) = &mut fr.flat {
-            return Ok(flat.run(env, pos));
+        if let FlatState::Ready(flat) = &mut fr.flat
+            && let Some(v) = flat.run(env, pos)
+        {
+            return Ok(v);
         }
         let c = self.code();
         let r = self.go(c, env, fr);
@@ -210,23 +220,11 @@ impl Prog {
             && let FlatState::Untried(runs) = &mut fr.flat
         {
             *runs += 1;
-            if *runs >= 2 || c.flat.is_none() {
-                let flat = c
-                    .flat
-                    .as_ref()
-                    .filter(|shape| self.fill(c, shape, env, fr))
-                    .and_then(|shape| super::flat::build(self, c, shape, env, &fr.values, fr.images.as_deref()));
-                fr.flat = flat.map_or(FlatState::Off, |f| FlatState::Ready(Box::new(f)));
+            if *runs >= 2 {
+                fr.flat = super::trace::build(self, c, env, fr).map_or(FlatState::Off, |f| FlatState::Ready(Box::new(f)));
             }
         }
         r
-    }
-
-    /// Every register a straight run of `shape` reads computed for the run just made: what a branch not taken there skipped,
-    /// at the same pixel (a function with branches that runs straight has nothing that changes as it runs). Whether that
-    /// went through: a failure leaves the binding to the interpreter.
-    fn fill(&self, c: &Code, shape: &super::code::FlatShape, env: &FnEnv, fr: &mut Frame) -> bool {
-        shape.uniforms.iter().chain(&shape.order).all(|&i| ensure(self, c, i as usize, env, fr).is_ok())
     }
 
     /// [`Prog::run_bound`] at each of `pos` in turn, giving `each(k, result)` for the `k`-th, and leaving the frame as those
@@ -242,10 +240,10 @@ impl Prog {
         }
         let (Some(&last), FlatState::Ready(flat)) = (rest.last(), &mut fr.flat) else { return 0 };
         let first = pos.len() - rest.len();
-        let wide = flat.run_many(env, rest, |k, v| each(first + k, Ok(v)));
+        flat.run_many(env, rest, |k, v| each(first + k, Ok(v)));
         fr.clock += CLOCK_STEP * (rest.len() as u64 - 1);
         fr.new_run(last);
-        if wide { rest.len() } else { 0 }
+        rest.len()
     }
 
     /// Run the function with variables and random sequence carried in `state` (read before, updated after).
