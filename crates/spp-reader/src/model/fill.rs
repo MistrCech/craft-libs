@@ -13,12 +13,19 @@ pub struct FillEffect {
     pub sources: Vec<ProjectSource>,
     /// `projection` enum: 0 ×4644 (UV, Inferred), 6 ×1645, 2 ×1298, 1, 3, 7, 4 rarely.
     pub projection: u64,
-    /// `filtering` enum (2 ×6422, 0 ×1271).
+    /// `filtering` enum (2 ×6422, 0 ×1271): 2 ([`Self::SMOOTH`]) reads a minified image prefiltered, 0 at one point per
+    /// texel. A fill that holds its tiling itself (`uvScale`, format 35) has 0 for the prefiltered reading too, and reads as 2
+    /// here: measured on a graph tiled 15×2 in a stored result of format 35; one tiled 6×6 in format 55 is read at one point.
     pub filtering: u64,
     /// `uvTransformation0` (`uvTransformation` in a few newer files): placement of a UV-projected fill.
     pub uv_transform: Option<UvTransform>,
     /// The other projection settings (repetition, volume, falloffs, warp grid, size modes).
     pub placement: FillPlacement,
+}
+
+impl FillEffect {
+    /// The [`filtering`](Self::filtering) that prefilters a minified image.
+    pub const SMOOTH: u64 = 2;
 }
 
 /// `Data2DTransformation`: scale (tiling), translation (offset) and rotation (radians) in UV space.

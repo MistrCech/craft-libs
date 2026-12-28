@@ -93,11 +93,15 @@ impl ModelBuilder {
     fn fill(&mut self, e: &RawObject, depth: usize) -> FillEffect {
         let header = self.header(e);
         let sources = e.objects("sources").map(|s| self.source(s, depth)).collect();
+        let filtering = match e.u64("filtering").unwrap_or(0) {
+            0 if e.field("uvScale").is_some() => FillEffect::SMOOTH,
+            f => f,
+        };
         FillEffect {
             header,
             sources,
             projection: e.u64("projection").unwrap_or(0),
-            filtering: e.u64("filtering").unwrap_or(0),
+            filtering,
             uv_transform: match e.object("uvTransformation0").or_else(|| e.object("uvTransformation")) {
                 Some(t) => Some(self.uv_transform(t)),
                 None => own_uv_transform(e),
