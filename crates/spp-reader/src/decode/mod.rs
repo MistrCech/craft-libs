@@ -13,6 +13,7 @@ pub mod pixels;
 pub mod resource_toc;
 pub mod settings;
 pub mod texture_cache;
+pub mod tile_images;
 
 pub use error::DecodeError;
 pub use lz4_payload::Decompressed;
