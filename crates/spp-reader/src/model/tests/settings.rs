@@ -89,3 +89,28 @@ fn document_settings_are_on_the_document_and_on_every_set() {
     assert_eq!(flagged(&doc.unhandled), expected);
     assert_eq!(flagged(&doc.texture_sets[0].unhandled), expected);
 }
+
+#[test]
+fn an_older_fill_holds_its_tiling_itself() {
+    let placed = |scale: [f32; 2], angle: f32| {
+        let at = |x: [f32; 2]| V::Floats(0x02, x.to_vec());
+        vec![
+            ("GUIUvScaleRatioLocked", V::Bool(true)),
+            ("addressing", V::Enum(1)),
+            ("uvPosition", at([0.0; 2])),
+            ("uvRotation", V::Float(angle)),
+            ("uvScale", at(scale)),
+        ]
+    };
+    let l = layer_with(10, vec![fill_with(30, vec![], placed([15.0, 2.0], 0.0)), fill_with(40, vec![], placed([1.0, 1.0], 0.5))], vec![]);
+    let (doc, report) = build(&single_set(vec![l]));
+    let content = &doc.texture_sets[0].layers[0].content;
+    let fill = |i: usize| match &content[i] {
+        ProjectEffect::Fill(f) => f,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(fill(0).uv_transform, Some(UvTransform { scale: [15.0, 2.0], translation: [0.0, 0.0], rotation: 0.0 }));
+    assert!(flagged(&fill(0).header.unhandled).is_empty());
+    assert_eq!(flagged(&fill(1).header.unhandled).len(), 1, "a rotation is flagged");
+    assert!(report.unknown_fields.is_empty(), "{:?}", report.unknown_fields);
+}
