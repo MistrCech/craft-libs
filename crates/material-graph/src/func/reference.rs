@@ -143,6 +143,10 @@ impl Prog {
                 let (x, y, z) = (self.arg(n, 0, env, pos, st)?, self.arg(n, 1, env, pos, st)?, self.arg(n, 2, env, pos, st)?);
                 lerp3(&x, &y, &z)?
             }
+            Op::Fma => {
+                let (x, y, z) = (self.arg(n, 0, env, pos, st)?, self.arg(n, 1, env, pos, st)?, self.arg(n, 2, env, pos, st)?);
+                fma3(&x, &y, &z)?
+            }
             Op::Smooth => {
                 let (x, y, z) = (self.arg(n, 0, env, pos, st)?, self.arg(n, 1, env, pos, st)?, self.arg(n, 2, env, pos, st)?);
                 smooth3(&x, &y, &z)?

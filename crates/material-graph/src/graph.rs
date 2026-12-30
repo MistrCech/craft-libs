@@ -481,6 +481,7 @@ pub fn label(kind: &str) -> String {
         "f_sample_gray" => "Sample Grayscale",
         "f_sample_color" => "Sample Color",
         "f_lerp" => "Lerp",
+        "f_fma" => "Multiply Add",
         "f_atan2" | "f_atan2_approx" => "Atan2",
         "f_eq" => "Equal",
         "f_ne" => "Not Equal",

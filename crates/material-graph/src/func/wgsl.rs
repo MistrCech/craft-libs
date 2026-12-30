@@ -290,6 +290,16 @@ fn sample_expression(binding: Option<usize>, filter: u32, grey: bool, coordinate
     Some(if grey { format!("tc_lum({read})") } else { read })
 }
 
+/// The operators of three numbers, lane by lane.
+fn of_three(op: Op, [a, b, c]: [&str; 3], lanes: usize) -> String {
+    match op {
+        Op::Clamp => format!("clamp({a}, min({b}, {c}), max({b}, {c}))"),
+        Op::Lerp => format!("{a} + ({b} - {a}) * {c}"),
+        Op::Fma => format!("fma({a}, {b}, {c})"),
+        _ => call_lanes("tc_smooth", &[a.to_owned(), b.to_owned(), c.to_owned()], lanes),
+    }
+}
+
 fn expression(
     code: &Code,
     index: usize,
@@ -340,15 +350,7 @@ fn expression(
             let binding = sample_binding(instruction.x, &info.slot, inputs, images, bindings);
             sample_expression(binding, info.filter.unwrap_or(1), instruction.op == Op::SampleGray, || float(0, 2))?
         }
-        Op::Clamp => {
-            let (a, lo, hi) = (float(0, lanes)?, float(1, lanes)?, float(2, lanes)?);
-            format!("clamp({a}, min({lo}, {hi}), max({lo}, {hi}))")
-        }
-        Op::Lerp => {
-            let (a, b, t) = (float(0, lanes)?, float(1, lanes)?, float(2, lanes)?);
-            format!("{a} + ({b} - {a}) * {t}")
-        }
-        Op::Smooth => call_lanes("tc_smooth", &[float(0, lanes)?, float(1, lanes)?, float(2, lanes)?], lanes),
+        Op::Clamp | Op::Lerp | Op::Fma | Op::Smooth => of_three(instruction.op, [&float(0, lanes)?, &float(1, lanes)?, &float(2, lanes)?], lanes),
         Op::If => {
             let condition = value(0)?;
             let read =

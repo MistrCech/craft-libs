@@ -311,6 +311,7 @@ pub const FUNC_SPECS: &[Spec] = &[
     f!("f_distance", ["a", "b"], [], "distance between two points"),
     f!("f_clamp", ["a", "b", "c"], [], "clamp a between b (low) and c (high)"),
     f!("f_lerp", ["a", "b", "c"], [], "a + (b - a) * c"),
+    f!("f_fma", ["a", "b", "c"], [], "a * b + c, rounded once"),
     f!("f_smoothstep", ["a", "b", "c"], [], "smooth 0..1 ramp of c between edges a and b"),
     f!("f_eq", ["a", "b"], [], "a == b"),
     f!("f_ne", ["a", "b"], [], "a != b"),
@@ -391,6 +392,7 @@ enum Op {
     Bin(B),
     Clamp,
     Lerp,
+    Fma,
     Smooth,
     If,
     Seq,
@@ -550,6 +552,7 @@ fn op_of(kind: &str) -> Option<Op> {
         "f_xor" => Op::Bin(Xor),
         "f_clamp" => Op::Clamp,
         "f_lerp" => Op::Lerp,
+        "f_fma" => Op::Fma,
         "f_smoothstep" => Op::Smooth,
         "f_if" => Op::If,
         "f_sequence" => Op::Seq,
@@ -840,6 +843,17 @@ fn lanes_num(a: &Num, b: &Num) -> Result<Num, String> {
     Ok(Num { lanes: lanes_of(a, b)?, int: false, v: [0.0; 4] })
 }
 
+/// `a * b + c` rounded once: a product of two single-precision numbers is exact here.
+fn fma3(a: &Value, b: &Value, c: &Value) -> Result<Value, String> {
+    let (a, b, c) = (a.num()?, b.num()?, c.num()?);
+    let lanes = lanes_of(&lanes_num(&a, &b)?, &c)?;
+    let mut v = [0.0; 4];
+    for (i, o) in v.iter_mut().enumerate().take(lanes as usize) {
+        *o = clean(lane(&a, i) * lane(&b, i) + lane(&c, i));
+    }
+    Ok(Value::Num(Num { lanes, int: false, v }))
+}
+
 fn lerp3(a: &Value, b: &Value, t: &Value) -> Result<Value, String> {
     if let (
         Value::Num(Num { lanes: 1, v: [p, ..], .. }),
@@ -949,6 +963,7 @@ fn infer_pure(op: Op, args: &[Option<Pin>], mask: &str) -> Result<Pin, String> {
         Op::Bin(b) => binary(b, get(0)?, get(1)?)?,
         Op::Clamp => clamp3(get(0)?, get(1)?, get(2)?)?,
         Op::Lerp => lerp3(get(0)?, get(1)?, get(2)?)?,
+        Op::Fma => fma3(get(0)?, get(1)?, get(2)?)?,
         Op::Smooth => smooth3(get(0)?, get(1)?, get(2)?)?,
         Op::Swizzle => swizzle(get(0)?, mask)?,
         Op::ToFloat => coerce(&Value::Num(get(0)?.num()?), Pin::Float),
@@ -1352,6 +1367,7 @@ impl Prog {
             | Op::Bin(_)
             | Op::Clamp
             | Op::Lerp
+            | Op::Fma
             | Op::Smooth
             | Op::Swizzle => {
                 let args: Vec<Option<Pin>> = (0..3).map(|k| t(k, memo)).collect::<Result<_, _>>()?;
@@ -1515,6 +1531,19 @@ mod single_tests {
         let run = |m: &str| crate::graph::Graph::parse(&text(m)).unwrap().evaluate(Some(4)).unwrap()["o"].px[0][0];
         assert_eq!(run(""), 1.0);
         assert_eq!(run("meta float32 \"1\"\n"), 0.0);
+    }
+
+    #[test]
+    fn a_fused_product_and_sum_rounds_once() {
+        // 4097 * 4097 = 16785409 is odd and past the whole singles: rounded on its own it is 16785408, so less 16785408 it is 0, fused 1
+        let run = |sum: &str| {
+            let text = format!(
+                "size 4\nsubgraph f\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_float v=4097\nnode 3 f_float v=-16785408\nnode 4 f_mul a=@2 b=@2\nnode 5 {sum}\nnode 1 f_out in=@5\nend\nnode 1 pixel_processor fn=\"f\"\noutput o 1\n"
+            );
+            crate::graph::Graph::parse(&text).unwrap().evaluate(Some(4)).unwrap()["o"].px[0][0]
+        };
+        assert_eq!(run("f_add a=@4 b=@3"), 0.0);
+        assert_eq!(run("f_fma a=@2 b=@2 c=@3"), 1.0);
     }
 
     #[test]

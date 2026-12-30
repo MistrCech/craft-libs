@@ -456,8 +456,7 @@ impl Builder<'_, '_> {
             ("ifelse", _) => self.if_else(i, ins, &refs),
             // a left-out operand reads as 0, but these operators only take booleans
             ("and" | "or", Operands::Refs(refs)) if refs.contains(&NO_OPERAND) => self.bool_operands(ins, refs),
-            // in a pixel processor every product and sum of a dot rounds to single precision on its own, which a hash shows
-            // (measured by evaluating real nodes step by step: noise_anisotropic_noise #0, feather_stylized #0)
+            // in a pixel processor a dot rounds to single precision step by step, which a hash shows
             ("dot", Operands::Refs(x))
                 if let &[x0, x1] = x.as_slice()
                     && self.rand.mode == rand_mode::PIXEL =>
@@ -698,23 +697,20 @@ impl Builder<'_, '_> {
         format!("f_{} a=@{x} b=@{y}", ins.name())
     }
 
-    /// A dot product in a pixel processor: each product and each sum rounded on its own.
+    /// A dot product in a pixel processor, as a GPU runs it: the last lane's product is rounded, every lane before it is fused onto the
+    /// sum so far, up to the first (two lanes measured on the hash of a brushed metal; more lanes follow the same order, not measured).
     fn dot_rounded(&mut self, refs: &[u16], x0: u16, x1: u16) -> String {
         let n = self.lanes.get(usize::from(x0)).copied().unwrap_or(1).min(self.lanes.get(usize::from(x1)).copied().unwrap_or(1));
         let mut sum = None;
-        for l in LANES.iter().take(usize::from(n)) {
+        for l in LANES.iter().take(usize::from(n)).rev() {
             let (a, b, m) = (self.next_helper(), self.next_helper(), self.next_helper());
             let _ = writeln!(self.out, "node {a} f_swizzle a=@{} mask=\"{l}\"", self.operand(refs, 0));
             let _ = writeln!(self.out, "node {b} f_swizzle a=@{} mask=\"{l}\"", self.operand(refs, 1));
-            let _ = writeln!(self.out, "node {m} f_mul a=@{a} b=@{b}");
-            sum = Some(match sum {
-                None => m,
-                Some(s) => {
-                    let h = self.next_helper();
-                    let _ = writeln!(self.out, "node {h} f_add a=@{s} b=@{m}");
-                    h
-                }
-            });
+            let _ = match sum {
+                None => writeln!(self.out, "node {m} f_mul a=@{a} b=@{b}"),
+                Some(s) => writeln!(self.out, "node {m} f_fma a=@{a} b=@{b} c=@{s}"),
+            };
+            sum = Some(m);
         }
         format!("f_pin a=@{}", sum.unwrap_or(0))
     }

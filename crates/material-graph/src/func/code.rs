@@ -100,6 +100,7 @@ fn own_class(op: Op) -> Class {
         | Op::Bin(_)
         | Op::Clamp
         | Op::Lerp
+        | Op::Fma
         | Op::Smooth
         | Op::If
         | Op::Seq => Class::Const,

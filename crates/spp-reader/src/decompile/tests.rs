@@ -193,6 +193,24 @@ fn declared_colours_are_read_from_the_usertag() {
 }
 
 #[test]
+fn a_dot_in_a_pixel_processor_fuses_its_first_product_onto_the_rounded_second() {
+    use crate::decode::graph_package::compiled::{Instr, Operands};
+    let ins = |op, components, operands| Instr { op, components, ty: 9, operands };
+    let instrs = vec![ins(0x00, 2, Operands::Constant(vec![0x3f80_0000, 0x4000_0000])), ins(0x18, 1, Operands::Refs(vec![0, 0]))];
+    let text = |mode| {
+        let mut fns = Functions::default();
+        fns.rand.mode = mode;
+        fns.function(&Expr { offset: 0, end: 0, instrs: instrs.clone() }, &description(), None);
+        fns.subgraphs[0].1.clone()
+    };
+    let pixel = text(super::functions::rand_mode::PIXEL);
+    let (y, x) = (pixel.find("mask=\"y\"").expect("y"), pixel.find("mask=\"x\"").expect("x"));
+    assert!(y < x && pixel.matches("f_mul").count() == 1 && pixel.matches("f_fma").count() == 1 && !pixel.contains("f_add"), "{pixel}");
+    let parameter = text(super::functions::rand_mode::PARAMETER);
+    assert!(parameter.contains("f_dot") && !parameter.contains("f_fma"), "{parameter}");
+}
+
+#[test]
 fn the_first_operand_of_a_sequence_runs_only_for_its_sets() {
     use crate::decode::graph_package::compiled::{Instr, Operands};
     let ins = |op, operands| Instr { op, components: 1, ty: 9, operands };

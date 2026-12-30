@@ -11,8 +11,8 @@
 
 use super::code::{Code, FLOOR_ENV, FLOOR_PASS, FLOOR_RUN, FLOORS, Inst, NONE, build};
 use super::{
-    B, FnEnv, FnState, Num, Op, Prog, Value, binary, build_vec_ref, clamp3, clean, coerce, div_large, kind_of, lerp3, lum, map1, rnd, sample_px,
-    smooth3, swizzle,
+    B, FnEnv, FnState, Num, Op, Prog, Value, binary, build_vec_ref, clamp3, clean, coerce, div_large, fma3, kind_of, lerp3, lum, map1, rnd,
+    sample_px, smooth3, swizzle,
 };
 use crate::graph::Pin;
 use crate::lcg_rand as sr;
@@ -475,10 +475,11 @@ fn body_rest(p: &Prog, c: &Code, i: usize, inst: &Inst, env: &FnEnv, fr: &mut Fr
                 build_vec_ref(lanes, int, [part(a), part(b), part(d), part(e)], defaults)?
             }
         }
-        Op::Clamp | Op::Lerp | Op::Smooth => {
+        Op::Clamp | Op::Lerp | Op::Fma | Op::Smooth => {
             let f = match inst.op {
                 Op::Clamp => clamp3,
                 Op::Lerp => lerp3,
+                Op::Fma => fma3,
                 _ => smooth3,
             };
             if inst.impure {

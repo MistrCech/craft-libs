@@ -466,11 +466,12 @@ impl Trace<'_, '_> {
                 self.lanes(x.kind?, n, |_, k| x.lane(idx.get(k).copied().unwrap_or(0).into()))
             }
             Op::Vec(n, int) => self.vector(inst.ins, n, int, self.c.vec_defaults.get(inst.x as usize).copied().unwrap_or([0.0; 4]))?,
-            Op::Lerp | Op::Clamp | Op::Smooth => {
+            Op::Lerp | Op::Fma | Op::Clamp | Op::Smooth => {
                 let (x, y, z) = (self.num(a)?, self.num(b)?, self.num(d)?);
                 let (k, n) = match inst.op {
                     Op::Clamp => (K::Clamp, lanes2(x.n, lanes2(y.n, z.n)?)?),
                     Op::Lerp => (K::Lerp, lanes2(lanes2(x.n, y.n)?, z.n)?),
+                    Op::Fma => (K::Fma, lanes2(lanes2(x.n, y.n)?, z.n)?),
                     _ => (K::Smooth, lanes2(lanes2(x.n, y.n)?, z.n)?),
                 };
                 let int = inst.op == Op::Clamp && [x, y, z].iter().all(|v| v.is(Kind::Int));

@@ -104,6 +104,7 @@ fn random_function(r: &mut Rng, n: usize, style: usize, callee: Option<&str>) ->
                 let op = ["f_min", "f_max", "f_pow", "f_mod", "f_div", "f_atan2", "f_atan2_approx", "f_step"][r.below(8)];
                 format!("{op} a=@{x} b=@{y}")
             }
+            31 if r.chance(50) => format!("f_fma a=@{x} b=@{y} c=@{z}"),
             31 => format!("f_clamp a=@{x} b=@{y} c=@{z}"),
             32 => format!("f_smoothstep a=@{x} b=@{y} c=@{z}"),
             33 => {

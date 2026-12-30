@@ -32,6 +32,8 @@ pub(super) enum K {
     Bin(B),
     Un(U),
     Lerp,
+    /// `a * b + c`, rounded once
+    Fma,
     Clamp,
     Smooth,
     /// the operations of whole numbers, which single precision doesn't round
@@ -89,7 +91,7 @@ impl K {
             K::PosX | K::PosY | K::Noise { .. } => 0,
             K::Un(_) | K::UnInt(_) | K::Trunc | K::Round | K::Not => 1,
             K::Start | K::StartAtZero | K::Low24 | K::Step(..) | K::Output => 1,
-            K::Lerp | K::Clamp | K::Smooth | K::ClampInt | K::Select => 3,
+            K::Lerp | K::Fma | K::Clamp | K::Smooth | K::ClampInt | K::Select => 3,
             _ => 2,
         }
     }
@@ -243,6 +245,7 @@ fn wide_op<const SINGLE: bool>(k: K, d: u32, a: [u32; 3], s: &mut [f64], pos: &[
         K::Bin(op) => put2::<SINGLE>(s, d, m, (&row(s, x), &row(s, y)), |p, q| clean(bin_lane(op, p, q))),
         K::Un(op) => put1::<SINGLE>(s, d, m, &row(s, x), |x| clean(un_lane(op, x))),
         K::Lerp => put3::<SINGLE>(s, d, m, (&row(s, x), &row(s, y), &row(s, z)), |p, q, t| clean(p + (q - p) * t)),
+        K::Fma => put3::<SINGLE>(s, d, m, (&row(s, x), &row(s, y), &row(s, z)), |p, q, r| clean(p * q + r)),
         K::Clamp => put3::<SINGLE>(s, d, m, (&row(s, x), &row(s, y), &row(s, z)), clamp_lane),
         K::Smooth => put3::<SINGLE>(s, d, m, (&row(s, x), &row(s, y), &row(s, z)), |lo, hi, v| {
             let t = if (hi - lo).abs() < 1e-12 { if v < lo { 0.0 } else { 1.0 } } else { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) };
