@@ -384,8 +384,9 @@ impl NearestColumns {
             }
             let cross = |p: usize| {
                 let hp = height(p).unwrap_or(0.0);
-                let (pf, qf) = (p as f32, i as f32);
-                (hi - hp + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))
+                // in f64: over three periods of 4096 the squares no longer fit f32
+                let (pf, qf, ax2) = (p as f64, i as f64, f64::from(ax2));
+                ((f64::from(hi) - f64::from(hp) + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))) as f32
             };
             let mut s = cross(site_at(site, top));
             while s <= from_at(from, top) && top > 0 {
@@ -576,6 +577,17 @@ mod tests {
     }
 
     #[test]
+    fn a_set_pixel_is_its_own_nearest_at_every_size() {
+        for w in [1024usize, 4096, 8192] {
+            for tile in [true, false] {
+                let field = NearestField::new(w, 1, |_, _| true, 1.0, 1.0, [tile, tile]);
+                let off = (0..w).filter(|&x| !matches!(field.cells.get(x), Some(Some((d, at, _))) if *d == 0.0 && *at == x)).count();
+                assert_eq!(off, 0, "{w} across, tile {tile}");
+            }
+        }
+    }
+
+    #[test]
     fn distance_does_not_cross_an_edge_that_does_not_repeat() {
         let field = NearestField::new(64, 64, |x, y| x == 0 && y == 0, 1.0, 1.0, [false, false]);
         assert_eq!(field.at(62, 0), Some((62.0 * 62.0, 0, 0)));
@@ -667,8 +679,8 @@ mod tests {
                 }
                 let cross = |p: usize| {
                     let hp = height(p).unwrap_or(0.0);
-                    let (pf, qf) = (p as f32, i as f32);
-                    (hi - hp + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))
+                    let (pf, qf, ax2) = (p as f64, i as f64, f64::from(ax2));
+                    ((f64::from(hi) - f64::from(hp) + ax2 * (qf * qf - pf * pf)) / (2.0 * ax2 * (qf - pf))) as f32
                 };
                 let mut s = cross(site_at(&site, top));
                 while s <= from_at(&from, top) && top > 0 {
