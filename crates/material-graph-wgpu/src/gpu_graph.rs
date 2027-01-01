@@ -779,4 +779,36 @@ mod tests {
             assert!(apart == 0.0, "case {case}: {apart} apart, {unlike} unlike");
         }
     }
+
+    /// The CPU rounds every sum and product of a single-precision function on its own, in the order the function has them. An
+    /// adapter's compiler that sees them whole may fold them together (two products of one factor into one, two added constants into
+    /// one), which moves the last bit, and a `floor` or a hash after it moves the whole value. So each of them is held apart.
+    #[test]
+    fn sums_and_products_are_rounded_one_by_one_on_any_adapter() {
+        let Ok(gpu) = crate::headless::Headless::new() else { return };
+        let backend = gpu.accelerator();
+        let cancel = Cancel::new();
+        // (x k + y k + k / 2 + x) 37 + 18, scaled by a power of two into 0..1
+        let graph = Graph::parse(
+            "size 256\nsubgraph example\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 1 f_pos\n\
+             node 2 f_swizzle a=@1 mask=\"x\"\nnode 3 f_swizzle a=@1 mask=\"y\"\nnode 4 f_float v=23140.7\n\
+             node 5 f_mul a=@2 b=@4\nnode 6 f_mul a=@3 b=@4\nnode 7 f_add a=@5 b=@6\nnode 8 f_float v=11570.35\n\
+             node 9 f_add a=@7 b=@8\nnode 10 f_add a=@9 b=@2\nnode 11 f_float v=37\nnode 12 f_mul a=@10 b=@11\n\
+             node 13 f_float v=18\nnode 14 f_add a=@12 b=@13\nnode 15 f_float v=0.0000002384185791015625\n\
+             node 16 f_mul a=@14 b=@15\nnode 17 f_out in=@16\nend\nnode 1 pixel_processor fn=\"example\"\noutput out 1\n",
+        )
+        .unwrap();
+        let program = compile_named(&graph.subgraphs, "example").unwrap();
+        let environment = FnEnv::new([256.0, 256.0]);
+        let Some(PixelOutput::Grey(pixels)) =
+            backend.pixel(PixelRequest { program: &program, environment: &environment, size: [256, 256], cancel: &cancel }).unwrap()
+        else {
+            panic!("the function must run on the GPU");
+        };
+        let expected = Grey::from_fn(256, 256, |u, v| program.run(&environment, [f64::from(u), f64::from(v)]).unwrap().as_f32());
+        let spread = expected.px.iter().filter(|&&v| (v - 0.25).abs() > 1e-3).count();
+        assert!(spread > 256 * 64, "the function must vary: {spread}");
+        let unlike = expected.px.iter().zip(&pixels.px).filter(|(a, b)| a != b).count();
+        assert_eq!(unlike, 0, "texels unlike the CPU");
+    }
 }

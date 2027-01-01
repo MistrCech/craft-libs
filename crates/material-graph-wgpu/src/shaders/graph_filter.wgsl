@@ -53,9 +53,11 @@ fn affine_uv(uv: vec2<f32>) -> vec2<f32> {
     // Retain the reference arithmetic's intermediate rounding at nearest and bilinear sampling boundaries.
     let horizontal = bitcast<vec2<u32>>(params.direction.xy * center.x);
     let vertical = bitcast<vec2<u32>>(params.direction.zw * center.y);
-    let shifted = bitcast<vec2<f32>>(select(horizontal, vec2<u32>(0u), horizontal == vec2<u32>(0x80000000u)))
-        + bitcast<vec2<f32>>(select(vertical, vec2<u32>(0u), vertical == vec2<u32>(0x80000000u)));
-    return shifted + 0.5 + params.values.xy;
+    let shifted = individual_sum(
+        bitcast<vec2<f32>>(select(horizontal, vec2<u32>(0u), horizontal == vec2<u32>(0x80000000u))),
+        bitcast<vec2<f32>>(select(vertical, vec2<u32>(0u), vertical == vec2<u32>(0x80000000u))),
+    );
+    return individual_sum(shifted, vec2<f32>(0.5)) + params.values.xy;
 }
 
 fn luminance(v: f32) -> f32 {

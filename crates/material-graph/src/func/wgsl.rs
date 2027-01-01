@@ -426,9 +426,9 @@ fn binary(op: B, a: &str, b: &str, n: usize) -> Option<String> {
     let call = |f| format!("{f}({a}, {b})");
     let map = |f| call_lanes(f, &[a.to_owned(), b.to_owned()], n);
     Some(match op {
-        B::Add => format!("{a} + {b}"),
-        B::Sub => format!("{a} - {b}"),
-        B::Mul => format!("{a} * {b}"),
+        B::Add => format!("tc_hold{n}({a} + {b})"),
+        B::Sub => format!("tc_hold{n}({a} - {b})"),
+        B::Mul => format!("tc_hold{n}({a} * {b})"),
         B::Div => format!("select({zero}, {}, {b} != {zero})", map("tc_div")),
         B::DivLarge => map("tc_div_large"),
         B::Mod => format!("select({zero}, {a} - {b} * floor({a} / {b}), {b} != {zero})"),
@@ -438,7 +438,7 @@ fn binary(op: B, a: &str, b: &str, n: usize) -> Option<String> {
         B::Atan2 => call("atan2"),
         B::Atan2Approx => map("tc_atan2"),
         B::Step => call("step"),
-        B::Dot if n == 1 => format!("{a} * {b}"),
+        B::Dot if n == 1 => format!("tc_hold1({a} * {b})"),
         B::Dot => call("dot"),
         B::Cross => call("cross"),
         B::Distance if n == 1 => format!("abs({a} - {b})"),

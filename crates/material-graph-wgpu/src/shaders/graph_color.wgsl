@@ -148,7 +148,7 @@ fn affine_at(p: vec2u) -> vec4f {
     let center = (vec2f(p) + 0.5) / vec2f(size) - 0.5;
     let horizontal = individual_product(params.direction.xy, vec2f(center.x));
     let vertical = individual_product(params.direction.zw, vec2f(center.y));
-    let uv = horizontal + vertical + 0.5 + params.weights.xy;
+    let uv = individual_sum(individual_sum(horizontal, vertical), vec2f(0.5)) + params.weights.xy;
     return stepped_color(uv, size, vec2<bool>(true));
 }
 

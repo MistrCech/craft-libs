@@ -1,4 +1,12 @@
 // Addressing and 1/256-step bilinear taps shared by compiled grayscale and color filters.
+
+// The CPU rounds each sum of a coordinate on its own, left to right. An adapter's compiler that sees the sums whole may add them in
+// another order (an Intel Arc does), which moves the last bit and, at a texel edge, the texel. Canonicalizing signed zeros keeps
+// each sum apart without changing where it reads.
+fn individual_sum(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let bits = bitcast<vec2<u32>>(a + b);
+    return bitcast<vec2<f32>>(select(bits, vec2<u32>(0u), bits == vec2<u32>(0x80000000u)));
+}
 fn limit(p: i32, n: i32, wrap: bool) -> u32 {
     if wrap {
         // The packed input axes are powers of two

@@ -80,6 +80,25 @@ fn tc_div_large(p: f32, q: f32) -> f32 {
     return sign(p) * 1e30;
 }
 
+// A sum, a difference or a product as the program wrote it, rounded once and on its own: what comes out of here the adapter's compiler
+// cannot see through, so it cannot fold the step into its neighbours (a*b + a*c into a*(b + c), (x + 1) + 2 into x + 3), which moves
+// the last bit. The bits pass through an exclusive or with the sign of the width, a zero known only when the shader runs.
+fn tc_hold1(v: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(v) ^ (bitcast<u32>(parameters[0].x) >> 31u));
+}
+
+fn tc_hold2(v: vec2f) -> vec2f {
+    return bitcast<vec2f>(bitcast<vec2u>(v) ^ vec2u(bitcast<u32>(parameters[0].x) >> 31u));
+}
+
+fn tc_hold3(v: vec3f) -> vec3f {
+    return bitcast<vec3f>(bitcast<vec3u>(v) ^ vec3u(bitcast<u32>(parameters[0].x) >> 31u));
+}
+
+fn tc_hold4(v: vec4f) -> vec4f {
+    return bitcast<vec4f>(bitcast<vec4u>(v) ^ vec4u(bitcast<u32>(parameters[0].x) >> 31u));
+}
+
 // Whole-number arithmetic for the steps a hash magnifies. An adapter's `fma` rounds once or twice by its maker and its cosine is only
 // roughly right (on an Intel Arc `fma` is a product and a sum, and `cos` near 1 is up to 3e-5 off), while `fract(cos(..) * 12345.7)`
 // shows every bit of either. A 64-bit number is its (high, low) words.
