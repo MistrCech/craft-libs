@@ -736,4 +736,47 @@ mod tests {
             }
         }
     }
+
+    /// `fma` rounds once on some adapters and twice on others, and their cosines differ in the last bits or more; a hash spreads either
+    /// over its whole range. So the shader does the fused product, the turn and its sine and cosine in whole numbers, and every adapter
+    /// gives what the CPU gives.
+    #[test]
+    fn a_fused_product_and_a_cosine_of_many_turns_are_the_cpus_on_any_adapter() {
+        let Ok(gpu) = crate::headless::Headless::new() else { return };
+        let backend = gpu.accelerator();
+        let cancel = Cancel::new();
+        let head = "size 256\nsubgraph example\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 1 f_pos\n\
+                    node 2 f_swizzle a=@1 mask=\"x\"\nnode 3 f_swizzle a=@1 mask=\"y\"\n\
+                    node 4 f_float v=23140.7\nnode 5 f_mul a=@2 b=@4\nnode 6 f_float v=2665.14\nnode 7 f_mul a=@3 b=@6\n";
+        let tail = "end\nnode 1 pixel_processor fn=\"example\"\noutput out 1\n";
+        // what a product loses to its rounding, which only a fused product sees
+        let residual = "node 8 f_mul a=@5 b=@7\nnode 9 f_float v=-1\nnode 10 f_mul a=@8 b=@9\nnode 11 f_fma a=@5 b=@7 c=@10\n\
+                        node 12 f_float v=0.0625\nnode 13 f_mul a=@11 b=@12\nnode 14 f_float v=0.5\nnode 15 f_add a=@13 b=@14\nnode 16 f_out in=@15\n";
+        // a product and a far smaller number in one rounding
+        let sum = "node 8 f_fma a=@5 b=@7 c=@3\nnode 9 f_float v=0.00000001\nnode 10 f_mul a=@8 b=@9\nnode 11 f_out in=@10\n";
+        // the cosine and the sine of up to some hundreds of turns; the angle is a fused product too, so that no adapter rearranges it
+        let cosine = "node 8 f_float v=2314.07\nnode 9 f_fma a=@2 b=@8 c=@3\nnode 10 f_cos_f32turns a=@9\nnode 11 f_float v=0.25\n\
+                      node 12 f_mul a=@10 b=@11\nnode 13 f_float v=0.5\nnode 14 f_add a=@12 b=@13\nnode 15 f_out in=@14\n";
+        let sine = cosine.replace("f_cos_f32turns", "f_sin_f32turns");
+        // turns below zero, where the part after the floor is rounded
+        let negative = cosine.replace("v=2314.07", "v=-231.407");
+        // a quotient, which an adapter may round either way
+        let quotient = "node 8 f_div_large a=@5 b=@7\nnode 9 f_float v=0.0004\nnode 10 f_mul a=@8 b=@9\nnode 11 f_out in=@10\n";
+        for (case, body) in [residual, sum, cosine, sine.as_str(), negative.as_str(), quotient].into_iter().enumerate() {
+            let graph = Graph::parse(&format!("{head}{body}{tail}")).unwrap();
+            let program = compile_named(&graph.subgraphs, "example").unwrap();
+            let environment = FnEnv::new([256.0, 256.0]);
+            let Some(PixelOutput::Grey(pixels)) =
+                backend.pixel(PixelRequest { program: &program, environment: &environment, size: [256, 256], cancel: &cancel }).unwrap()
+            else {
+                panic!("the function must run on the GPU");
+            };
+            let expected = Grey::from_fn(256, 256, |u, v| program.run(&environment, [f64::from(u), f64::from(v)]).unwrap().as_f32());
+            let spread = expected.px.iter().filter(|&&v| (v - 0.5).abs() > 1e-3).count();
+            assert!(spread > 256 * 64, "case {case} must vary: {spread}");
+            let apart = expected.px.iter().zip(&pixels.px).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let unlike = expected.px.iter().zip(&pixels.px).filter(|(a, b)| a != b).count();
+            assert!(apart == 0.0, "case {case}: {apart} apart, {unlike} unlike");
+        }
+    }
 }

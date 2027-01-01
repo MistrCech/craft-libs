@@ -295,7 +295,7 @@ fn of_three(op: Op, [a, b, c]: [&str; 3], lanes: usize) -> String {
     match op {
         Op::Clamp => format!("clamp({a}, min({b}, {c}), max({b}, {c}))"),
         Op::Lerp => format!("{a} + ({b} - {a}) * {c}"),
-        Op::Fma => format!("fma({a}, {b}, {c})"),
+        Op::Fma => call_lanes("tc_fma", &[a.to_owned(), b.to_owned(), c.to_owned()], lanes),
         _ => call_lanes("tc_smooth", &[a.to_owned(), b.to_owned(), c.to_owned()], lanes),
     }
 }
@@ -429,7 +429,7 @@ fn binary(op: B, a: &str, b: &str, n: usize) -> Option<String> {
         B::Add => format!("{a} + {b}"),
         B::Sub => format!("{a} - {b}"),
         B::Mul => format!("{a} * {b}"),
-        B::Div => format!("select({zero}, {a} / {b}, {b} != {zero})"),
+        B::Div => format!("select({zero}, {}, {b} != {zero})", map("tc_div")),
         B::DivLarge => map("tc_div_large"),
         B::Mod => format!("select({zero}, {a} - {b} * floor({a} / {b}), {b} != {zero})"),
         B::Pow => map("tc_pow"),
