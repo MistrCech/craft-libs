@@ -20,6 +20,7 @@ use crate::decode::graph_package::compiled::{
     Assembly, AtomicNode, BlendAlpha, Kind, NormalOptions, Operands, SampleDepth, TransformSampling, Value, ValueType,
 };
 use crate::decode::graph_package::{Description, GraphInputInfo, INPUT_TYPE_IMAGE};
+use crate::format_names::{OUTPUT_SIZE_INPUT, RANDOM_SEED_INPUT};
 use functions::{Functions, ValueNode};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -109,9 +110,12 @@ fn write(desc: &Description, asm: &Assembly, size: usize, keep: Option<&std::col
     let mut programs = Vec::new();
     let mut embedded = Vec::new();
 
-    // parameters (not images, not the $ system inputs)
-    let params: Vec<&GraphInputInfo> = desc.inputs.iter().filter(|i| i.ty != INPUT_TYPE_IMAGE && !i.identifier.starts_with('$')).collect();
-    for (k, p) in params.iter().enumerate() {
+    // parameters (not images, not the $ system inputs); the system inputs that functions read by name hold a value too
+    // (a graph scales its blurs by `$pixelsize`), but are no parameter to show
+    let (system, params): (Vec<&GraphInputInfo>, Vec<_>) =
+        desc.inputs.iter().filter(|i| i.ty != INPUT_TYPE_IMAGE).partition(|i| i.identifier.starts_with('$'));
+    let named = system.into_iter().filter(|i| ![OUTPUT_SIZE_INPUT, RANDOM_SEED_INPUT].contains(&i.identifier.as_str()));
+    for (k, p) in params.iter().copied().chain(named).enumerate() {
         let _ = writeln!(body, "node {} {}", PARAM_IDS + k, input_value(p));
     }
     let images: Vec<String> = desc.inputs.iter().filter(|i| i.ty == INPUT_TYPE_IMAGE).map(|i| i.identifier.clone()).collect();

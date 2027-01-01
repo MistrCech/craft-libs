@@ -339,6 +339,21 @@ fn a_text_node_draws_its_text_input_with_the_stored_truetype_font_or_else_the_bu
 }
 
 #[test]
+fn a_system_input_read_by_name_keeps_its_declared_value_and_is_no_parameter() {
+    let mut desc = text_description();
+    for (uid, identifier, ty, default) in [(70001, "$pixelsize", 1, "1,1"), (70002, "$randomseed", 4, "3")] {
+        let mut input = desc.inputs[0].clone();
+        (input.uid, input.identifier, input.ty, input.default) = (uid, identifier.into(), ty, Some(default.into()));
+        desc.inputs.insert(0, input);
+    }
+    let d = super::decompile(&desc, &Assembly::parse(&one_text([0, 1, 0, 0])).unwrap(), 64);
+    assert!(d.text.contains("input_value name=\"$pixelsize\" type=3 x=1 y=1"), "{}", d.text);
+    assert!(!d.text.contains("expose \"$"), "nothing to set by hand: {}", d.text);
+    assert!(!d.text.contains("name=\"$outputsize\"") && !d.text.contains("name=\"$randomseed\""), "the render gives these: {}", d.text);
+    assert!(d.text.contains("node 100000 input_value name=\"text\""), "the parameters keep their ids: {}", d.text);
+}
+
+#[test]
 fn a_font_s_line_is_its_ascender_to_its_descender() {
     // two tables, 2048 units an em: `head` keeps them 18 bytes in, `hhea` its ascender and descender 4 and 6 bytes in
     let (head, hhea) = (12 + 2 * 16, 12 + 2 * 16 + 20);
