@@ -9,7 +9,7 @@ use super::resources::ResourceRef;
 use crate::container::hdf5::{Hdf5File, ReadAt};
 use crate::decode::assbin::{AssbinScene, MeshMetadata, Normalization};
 use crate::decode::document::{ClassCensus, DocumentMaterials, DocumentSettings, MaterialRecord};
-use crate::decode::document::{DocumentHeader, Layout as DocumentLayout};
+use crate::decode::document::{DocumentHeader, ENUM_CHANNEL_IS_INDEX};
 use crate::decode::resource_toc::ResourceToc;
 use crate::decode::settings::ProjectSettings;
 use crate::model::{ModelReport, ProjectDocument};
@@ -93,18 +93,16 @@ impl ProjectFile {
     }
 
     pub fn cache_entries(&self) -> Vec<CacheEntryRef> {
-        let compact = self
+        let by_index = self
             .read_prefix(paths::DOCUMENT, DOCUMENT_HEADER_LEN)
             .ok()
             .and_then(|data| DocumentHeader::parse(&data).ok())
-            .is_some_and(|h| h.layout == DocumentLayout::Compact);
-        // A leaf above the last mask index (71) can only be a channel bit: some compact-layout files keep bits.
-        let bit_leaf = self
-            .layout
-            .datasets_under(paths::TEXTURE_CACHE)
-            .any(|d| d.path.rsplit('/').next().and_then(|leaf| leaf.parse::<u64>().ok()).is_some_and(|n| n > 71));
-        let numbering = if compact && !bit_leaf { LeafNumbering::Index } else { LeafNumbering::Bit };
-        CacheEntryRef::all_in(&self.layout, numbering)
+            .is_some_and(|h| h.format_version >= ENUM_CHANNEL_IS_INDEX);
+        if !by_index {
+            return CacheEntryRef::all_in(&self.layout, LeafNumbering::Bit);
+        }
+        let entries = CacheEntryRef::all_in(&self.layout, LeafNumbering::Index);
+        CacheEntryRef::in_use(entries, |list| self.read(list).ok())
     }
 
     pub fn mesh(&self) -> Result<AssbinScene, ProjectError> {

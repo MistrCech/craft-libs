@@ -46,9 +46,9 @@ fn bit_of_wide(mask: u128) -> u64 {
     cleared | index_only << INDEX_ONLY_NARROW | users << USER_NARROW
 }
 
-/// From this format on a channel stored as an enum is its index in the mask; before it (seen: 50, 55), the bit itself.
-/// Formats 79 to 91 weren't seen.
-const ENUM_CHANNEL_IS_INDEX: u32 = 92;
+/// From this format on a channel stored as an enum is its index in the mask, and texture-cache leaves are named by it;
+/// before it, the bit itself (seen up to 88). Formats 89 and 90 weren't seen.
+pub(crate) const ENUM_CHANNEL_IS_INDEX: u32 = 91;
 
 impl Scalar {
     /// Decodes a payload as delivered by [`super::Visitor::scalar`]; `None` if the size does not fit the tag.
@@ -169,5 +169,13 @@ mod tests {
         assert_eq!(Scalar::WideMask(0xff << 64 | 0x1f3a).channel_mask(), Some(0x3fc000 | 0x1f3a));
         assert_eq!(Scalar::WideMask(1 << 17 | 1 << 66).channel_mask(), Some(1 << 52 | 1 << 16));
         assert_eq!(Scalar::Enum(5).channel_mask(), Some(5));
+    }
+
+    #[test]
+    fn an_enum_channel_is_an_index_from_format_91_on() {
+        assert_eq!(Scalar::Enum(8192).channel_bit_in(88), Some(8192));
+        assert_eq!(Scalar::Enum(13).channel_bit_in(91), Some(8192));
+        assert_eq!(Scalar::Enum(0).channel_bit_in(91), Some(1), "base colour");
+        assert_eq!(Scalar::Enum(64).channel_bit_in(92), Some(1 << 14), "user 0");
     }
 }

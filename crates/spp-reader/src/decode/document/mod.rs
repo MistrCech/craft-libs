@@ -26,6 +26,7 @@ pub use header::{DocumentHeader, Layout};
 pub use materials::{BitmapRef, ChannelRecord, DocumentMaterials, MaterialRecord};
 pub use settings::{DocumentSettings, NormalMapSyscoord};
 pub use tag::{Payload, ValueTag};
+pub(crate) use value::ENUM_CHANNEL_IS_INDEX;
 pub use value::Scalar;
 pub use walker::{Visitor, walk};
 
